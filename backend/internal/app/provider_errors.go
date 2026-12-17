@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"yingce/backend/internal/model"
+	"yingce/backend/internal/protocol"
 )
 
 type providerError struct {
@@ -56,9 +57,18 @@ func (providerCircuitOpenError) Error() string {
 type providerStatePendingError struct {
 	TaskID string
 	Cause  error
+	// Stage 是上游可读的排队/生成阶段，worker 退回调度时写入任务进度。
+	Stage string
+	// Detached 表示协议声明了分离式回查：上游仍在排队或生成，而不是状态未同步。
+	Detached bool
+	// PollDelay 是分离式回查的下次回查间隔；0 表示使用默认间隔。
+	PollDelay time.Duration
 }
 
 func (e providerStatePendingError) Error() string {
+	if e.Detached {
+		return fmt.Sprintf("上游任务仍在排队或生成，将继续查询原任务（任务 %s）", e.TaskID)
+	}
 	return fmt.Sprintf("上游任务状态尚未同步，将继续查询原任务（任务 %s）", e.TaskID)
 }
 
@@ -67,23 +77,35 @@ func (e providerStatePendingError) Unwrap() error { return e.Cause }
 type providerAnalyticsKey struct{}
 
 type providerAnalyticsContext struct {
-	Service           *Service
-	Billing           taskBillingLifecycle
-	UserID            string
-	TaskID            string
-	TraceID           string
-	RequestID         string
-	BillingOrderID    string
-	BillingMode       string
-	Capability        string
-	Operation         string
-	ChannelID         string
-	ProxyURL          string
-	Model             string
-	VideoSeconds      int
-	RequestKind       string
-	ProviderRequestID string
-	ConcurrencyLimit  int
+	Protocol              model.APICallProtocol
+	Service               *Service
+	Billing               taskBillingLifecycle
+	UserID                string
+	TaskID                string
+	TraceID               string
+	RequestID             string
+	BillingOrderID        string
+	BillingMode           string
+	Capability            string
+	Operation             string
+	ChannelID             string
+	ProxyURL              string
+	Model                 string
+	VideoSeconds          int
+	RequestKind           string
+	ProviderRequestID     string
+	ProtocolReceipt       *protocolHTTPReceipt
+	ConcurrencyLimit      int
+	GenerationContentJSON string
+}
+
+func withProviderProtocol(ctx context.Context, metadata protocol.Metadata) context.Context {
+	analytics, ok := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
+	if !ok {
+		return ctx
+	}
+	analytics.Protocol = apiCallProtocol(metadata)
+	return context.WithValue(ctx, providerAnalyticsKey{}, analytics)
 }
 
 func withProviderAnalytics(ctx context.Context, service *Service, task model.Task) context.Context {
@@ -123,10 +145,7 @@ func resumedProviderRequestID(ctx context.Context) string {
 }
 
 func withProviderRequestKind(ctx context.Context, requestKind string) context.Context {
-	metadata, ok := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
-	if !ok {
-		return ctx
-	}
+	metadata, _ := ctx.Value(providerAnalyticsKey{}).(providerAnalyticsContext)
 	metadata.RequestKind = requestKind
 	return context.WithValue(ctx, providerAnalyticsKey{}, metadata)
 }

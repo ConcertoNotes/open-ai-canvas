@@ -24,28 +24,69 @@ func pixelOnlyImageSpec() CapabilitySpec {
 func TestDramaImageSizeSnapsToDeclaredPreset(t *testing.T) {
 	spec := pixelOnlyImageSpec()
 	defaults := map[string]any{"size": "1824x1024"}
-	cases := map[string]string{"9:16": "1024x1824", "16:9": "1824x1024", "1:1": "1024x1024", "4:3": "1024x1024"}
+	cases := map[string]string{"9:16": "1024x1824", "16:9": "1824x1024", "1:1": "1024x1024"}
 	for ratio, want := range cases {
-		if got := dramaImageSizeFor(spec, defaults, ratio); got != want {
-			t.Fatalf("%s => %q, want %q", ratio, got, want)
+		if got := dramaImageRequestForSpec(spec, defaults, ratio, ""); got.Size != want || got.Issue != "" {
+			t.Fatalf("%s => %+v, want %q", ratio, got, want)
 		}
 	}
-	// 3:4 与 9:16、1:1 等距，任选其一都必须是模型接受的值，绝不能原样发出比例。
-	if got := dramaImageSizeFor(spec, defaults, "3:4"); got != "1024x1824" && got != "1024x1024" {
-		t.Fatalf("3:4 must snap to an accepted pixel size, got %q", got)
+	// 没有接近的档位（4:3、3:4 离 1:1 与 16:9/9:16 都超过容差）时报错，绝不悄悄出方图。
+	for _, ratio := range []string{"4:3", "3:4"} {
+		if got := dramaImageRequestForSpec(spec, defaults, ratio, ""); got.Issue == "" || got.Size != "" {
+			t.Fatalf("%s must be rejected, got %+v", ratio, got)
+		}
+	}
+	if got := dramaImageRequestForSpec(spec, defaults, "16:9", "2k"); got.Issue == "" {
+		t.Fatalf("unsupported tier must be rejected, got %+v", got)
 	}
 }
 
-func TestDramaImageSizeKeepsRatioModelsAndOmitsUndeclared(t *testing.T) {
+func TestDramaImageSizeKeepsRatioModelsAndRejectsUndeclared(t *testing.T) {
 	ratioSpec := CapabilitySpec{Capability: "image", Options: map[string]OptionConstraint{"size": {Values: []any{"1:1", "3:4", "9:16"}}}}
-	if got := dramaImageSizeFor(ratioSpec, nil, "3:4"); got != "3:4" {
-		t.Fatalf("declared ratio must pass through, got %q", got)
+	if got := dramaImageRequestForSpec(ratioSpec, nil, "3:4", ""); got.Size != "3:4" {
+		t.Fatalf("declared ratio must pass through, got %+v", got)
 	}
-	if got := dramaImageSizeFor(ratioSpec, nil, "16:9"); got != "9:16" && got != "1:1" {
-		t.Fatalf("missing ratio snaps to the nearest declared value, got %q", got)
+	if got := dramaImageRequestForSpec(ratioSpec, nil, "16:9", ""); got.Issue == "" {
+		t.Fatalf("16:9 on a portrait-only model must be rejected, got %+v", got)
 	}
-	if got := dramaImageSizeFor(CapabilitySpec{Capability: "image"}, nil, "9:16"); got != "" {
-		t.Fatalf("models without a size option use their own default, got %q", got)
+	if got := dramaImageRequestForSpec(CapabilitySpec{Capability: "image"}, nil, "9:16", ""); got.Issue == "" {
+		t.Fatalf("models without a size option cannot honour the ratio, got %+v", got)
+	}
+	// 独立分辨率参数的模型：档位明确下发，尺寸取该档位的预设。
+	tiered := CapabilitySpec{Capability: "image", Options: map[string]OptionConstraint{"size": {Values: []any{"16:9", "1:1"}}, "imageResolution": {Values: []any{"1k", "2k"}}}, ImageSize: &CapabilityImageSize{Parameter: "aspect_ratio", Presets: []CapabilityImageSizePreset{
+		{Tier: "1k", Ratio: "16:9", Size: "1824x1024"}, {Tier: "2k", Ratio: "16:9", Size: "2752x1536"}, {Tier: "1k", Ratio: "1:1", Size: "1024x1024"}, {Tier: "2k", Ratio: "1:1", Size: "2048x2048"},
+	}}}
+	if got := dramaImageRequestForSpec(tiered, map[string]any{"imageResolution": "2k"}, "16:9", ""); got.Size != "16:9" || got.Resolution != "2k" {
+		t.Fatalf("default tier must be sent explicitly, got %+v", got)
+	}
+	if got := dramaImageRequestForSpec(tiered, map[string]any{"imageResolution": "2k"}, "16:9", "1k"); got.Resolution != "1k" {
+		t.Fatalf("chosen tier must win over the model default, got %+v", got)
+	}
+	if !dramaImageRatioMismatch(1024, 1024, "16:9") || dramaImageRatioMismatch(1824, 1024, "16:9") || dramaImageRatioMismatch(0, 0, "16:9") {
+		t.Fatal("result ratio check must flag square images only")
+	}
+}
+
+// 声明为大写档位时，短剧参考图也按声明原值下发，不能把小写档位透传给上游。
+func TestDramaImageResolutionUsesDeclaredCasing(t *testing.T) {
+	spec := CapabilitySpec{Capability: "image", Options: map[string]OptionConstraint{
+		"size":            {Values: []any{"16:9"}},
+		"imageResolution": {Values: []any{"1K", "2K", "4K"}},
+	}}
+	for tier, want := range map[string]string{"2k": "2K", "4K": "4K"} {
+		got := dramaImageRequestForSpec(spec, nil, "16:9", tier)
+		if got.Issue != "" || got.Resolution != want {
+			t.Fatalf("tier %q => %+v, want resolution %q", tier, got, want)
+		}
+		config := map[string]any{}
+		got.apply(config)
+		if config["imageResolution"] != want {
+			t.Fatalf("tier %q applied %#v, want %q", tier, config["imageResolution"], want)
+		}
+	}
+	// 模型默认档位同样按声明原值下发。
+	if got := dramaImageRequestForSpec(spec, map[string]any{"imageResolution": "2K"}, "16:9", ""); got.Resolution != "2K" {
+		t.Fatalf("default tier => %+v, want declared 2K", got)
 	}
 }
 
@@ -66,8 +107,47 @@ func TestDramaAssetSchemesRenderWithoutPlaceholders(t *testing.T) {
 	if problem := production.ValidateAssetPrompts(custom); !strings.Contains(problem, "{{未知变量}}") {
 		t.Fatalf("unknown placeholder must be rejected: %q", problem)
 	}
-	if custom.CharacterRatio != "3:4" {
+	if custom.CharacterRatio != production.AssetImageRatio {
 		t.Fatalf("custom scheme keeps a valid ratio: %q", custom.CharacterRatio)
+	}
+}
+
+func TestDramaAssetPromptsEnforceRatio(t *testing.T) {
+	svc, fake := newDramaTestService(t)
+	// 竖屏作品的画风写着竖屏构图：设定图（16:9）的提示词里不能再出现竖屏要求，其余画风保留。
+	settings := DramaSettings{ReviewMode: DramaReviewAuto, MediaMode: DramaMediaAuto, Concurrency: 16, Models: fakeDramaModels}
+	settings.EpisodeSeconds = 60
+	settings.StylePrompt = "真人实拍质感，9:16 竖屏构图，主体居中"
+	summary, err := svc.CreateDrama("usr-drama", CreateDramaRequest{Name: "画幅", Start: true, Settings: settings, Chapters: []DramaChapterInput{{Title: "第一章", Text: "萧炎……"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID := summary.Project.ID
+	runDramaTicks(t, svc, projectID, 20)
+	seen := map[string]bool{}
+	for _, req := range fake.requests {
+		if req.Type != "canvas_image" {
+			continue
+		}
+		if strings.Contains(req.Prompt, "9:16") || strings.Contains(req.Prompt, "竖屏") {
+			t.Fatalf("conflicting visual rule survived submission: %s", req.Prompt)
+		}
+		if !strings.Contains(req.Prompt, "真人实拍质感") || !strings.Contains(req.Prompt, "主体居中") {
+			t.Fatalf("non-frame style text was dropped: %s", req.Prompt)
+		}
+		if !strings.Contains(req.Prompt, "最终输出画幅必须为 16:9，横版，宽度大于高度") {
+			t.Fatalf("asset ratio missing from submission: %s", req.Prompt)
+		}
+		for kind, marker := range map[string]string{"character": "角色四格资产参考图", "prop": "道具设定图", "scene": "场景概念设定图"} {
+			if strings.Contains(req.Prompt, marker) {
+				seen[kind] = true
+			}
+		}
+	}
+	for _, kind := range []string{"character", "prop", "scene"} {
+		if !seen[kind] {
+			t.Fatalf("no %s image request was submitted", kind)
+		}
 	}
 }
 

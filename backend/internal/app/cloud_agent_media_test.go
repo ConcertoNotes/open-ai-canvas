@@ -43,6 +43,57 @@ func agentMediaFixture(t *testing.T) (*Service, *gorm.DB, cloudAgentMediaArgs) {
 	return s, db, a
 }
 
+func TestCloudAgentCreditsLabelPreservesSmallAmounts(t *testing.T) {
+	for _, test := range []struct {
+		micro int64
+		want  string
+	}{
+		{micro: 5_250, want: "0.00525 积分"},
+		{micro: CreditScale, want: "1 积分"},
+		{micro: 1_250_000, want: "1.25 积分"},
+		{micro: -5_250, want: "-0.00525 积分"},
+	} {
+		if got := cloudAgentCreditsLabel(test.micro); got != test.want {
+			t.Fatalf("cloudAgentCreditsLabel(%d) = %q, want %q", test.micro, got, test.want)
+		}
+	}
+}
+
+func TestCloudAgentPriceTiersExposeConvertedCreditsForEveryCurrency(t *testing.T) {
+	logical := cloudAgentPriceTiersWithCredits([]PublicLogicalModelPriceTier{{PriceCurrency: model.PriceCurrencyUSD, UnitPriceMicrocredits: 5_250}})
+	if got := logical[0].UnitPriceCredits; got != "0.00525" {
+		t.Fatalf("USD logical priceCredits = %q, want 0.00525", got)
+	}
+	channel := cloudAgentChannelPriceTiersWithCredits([]PublicChannelModelPriceTier{{PriceCurrency: model.PriceCurrencyCNY, UnitPriceMicrocredits: 1_250_000}})
+	if got := channel[0].UnitPriceCredits; got != "1.25" {
+		t.Fatalf("CNY channel priceCredits = %q, want 1.25", got)
+	}
+}
+
+func TestCloudAgentModelListIncludesExactCreditPricing(t *testing.T) {
+	s, db, _, _ := creationTestService(t)
+	seedAgentLogicalImageModel(t, s, db)
+	result, err := s.cloudAgentModelList(testGroupUserID(s), &ModelRequestIntent{Capability: "image", Inputs: map[string]int{}, Options: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := result.(map[string]any)
+	if catalog["pricingUnit"] != "credits" || catalog["pricingScale"] != int64(CreditScale) {
+		t.Fatalf("pricing contract = %#v", catalog)
+	}
+	if !strings.Contains(catalog["pricingGuidance"].(string), "1 积分 = 1,000,000 微积分") {
+		t.Fatalf("pricing guidance omits the conversion rule: %#v", catalog["pricingGuidance"])
+	}
+	models := catalog["models"].([]map[string]any)
+	if len(models) == 0 {
+		t.Fatal("model list is empty")
+	}
+	tiers := models[0]["priceTiers"].([]PublicLogicalModelPriceTier)
+	if len(tiers) == 0 || tiers[0].UnitPriceCredits == "" {
+		t.Fatalf("price tier has no exact credit label: %#v", tiers)
+	}
+}
+
 func agentMediaCall(a cloudAgentMediaArgs) cloudAgentCall {
 	raw, _ := json.Marshal(a)
 	call := cloudAgentCall{ID: "media-call"}
@@ -109,7 +160,7 @@ func approveAgentMediaDraft(t *testing.T, s *Service, runID string) {
 
 func TestCloudAgentMediaApprovalCreatesNodeReferencesAndResult(t *testing.T) {
 	s, db, a := agentMediaFixture(t)
-	catalog, err := s.cloudAgentModelList(nil)
+	catalog, err := s.cloudAgentModelList(testGroupUserID(s), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +331,7 @@ func TestCloudAgentUnavailableTransientReferenceIsNotRetryable(t *testing.T) {
 	s, _, args := agentMediaFixture(t)
 	args.ReferenceNodeIDs = nil
 	args.ReferenceTransientIDs = []string{"missing-transient"}
-	_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", args, map[string]cloudAgentTransientReference{})
+	_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", &args, map[string]cloudAgentTransientReference{})
 	if err == nil {
 		t.Fatal("missing transient reference was accepted")
 	}
@@ -534,6 +585,8 @@ func TestCloudAgentMediaFillsMissingSnapshotHash(t *testing.T) {
 
 func TestCloudAgentMediaFailedTaskUpdatesNode(t *testing.T) {
 	s, db, a := agentMediaFixture(t)
+	// This test advances the legacy scheduler itself; the approval waiter would race its checkpoint.
+	s.closeApprovedCloudAgentMediaWaiters()
 	run, _ := agentMediaRun(t, s, a, "request_approval")
 	if err := s.advanceCloudAgentByID("user", run.ID); err != nil {
 		t.Fatal(err)
@@ -592,7 +645,7 @@ func TestCloudAgentModelListFiltersActualReferences(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		catalog, err := s.cloudAgentModelList(intent)
+		catalog, err := s.cloudAgentModelList(testGroupUserID(s), intent)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -600,7 +653,7 @@ func TestCloudAgentModelListFiltersActualReferences(t *testing.T) {
 		if strings.Contains(string(encoded), `"channelModelKey":"text-only"`) != tc.wantText || !strings.Contains(string(encoded), `"channelModelKey":"seedance-test"`) {
 			t.Fatalf("unexpected filtered catalog for %s: %s", tc.args, encoded)
 		}
-		if intent != nil && !tc.wantText && (intent.Inputs["image"] != 2 || intent.Operation != "image_to_video") {
+		if intent != nil && !tc.wantText && (intent.Inputs["image"] != 2 || intent.Operation != "") {
 			t.Fatalf("intent = %+v", intent)
 		}
 	}
@@ -619,7 +672,7 @@ func TestCloudAgentModelListFiltersActualReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := s.cloudAgentModelList(intent)
+	catalog, err := s.cloudAgentModelList(testGroupUserID(s), intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +686,7 @@ func TestCloudAgentImageCatalogTreatsUnselectedPricedOptionsAsCandidates(t *test
 	imageModel := seedAgentLogicalImageModel(t, s, db)
 	intent := ModelRequestIntent{Capability: "image", Inputs: map[string]int{}, Options: map[string]any{}}
 
-	models, err := s.PublicLogicalModels(&intent)
+	models, err := s.PublicLogicalModels(testGroupAccess(s), &intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +702,7 @@ func TestCloudAgentImageCatalogTreatsUnselectedPricedOptionsAsCandidates(t *test
 		t.Fatalf("admin projection should expose the route's 9 configured tiers: %#v", adminModels)
 	}
 
-	catalog, err := s.cloudAgentModelList(&intent)
+	catalog, err := s.cloudAgentModelList(testGroupUserID(s), &intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,12 +716,12 @@ func TestCloudAgentImageCatalogTreatsUnselectedPricedOptionsAsCandidates(t *test
 	if logicalEntry == nil || len(logicalEntry["priceTiers"].([]PublicLogicalModelPriceTier)) != 9 {
 		t.Fatalf("agent catalog did not expose the logical candidate with 9 price tiers: %#v", logicalEntry)
 	}
-	defaultRoute, err := s.ResolveLogicalModel(imageModel.ID, intent)
+	defaultRoute, err := s.ResolveLogicalModel(nil, imageModel.ID, intent)
 	if err != nil || defaultRoute.PriceTier == nil {
 		t.Fatalf("declared model defaults must resolve a priced specification: %v", err)
 	}
 	selectedIntent := ModelRequestIntent{Capability: "image", Inputs: map[string]int{}, Options: map[string]any{"imageResolution": "4k", "quality": "max"}}
-	routed, err := s.ResolveLogicalModel(imageModel.ID, selectedIntent)
+	routed, err := s.ResolveLogicalModel(nil, imageModel.ID, selectedIntent)
 	if err != nil || routed.PriceTier == nil || routed.PriceTier.ID != "agent-image-4k-max" {
 		t.Fatalf("complete selection should resolve only its exact price tier: routed=%#v error=%v", routed, err)
 	}
@@ -683,14 +736,14 @@ func TestCloudAgentImageCatalogRejectsUnpricedExplicitCombination(t *testing.T) 
 	s.invalidateRouteCatalog()
 	intent := ModelRequestIntent{Capability: "image", Inputs: map[string]int{}, Options: map[string]any{"imageResolution": "4k", "quality": "max"}}
 
-	models, err := s.PublicLogicalModels(&intent)
+	models, err := s.PublicLogicalModels(testGroupAccess(s), &intent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(models) != 1 || models[0].ID != imageModel.ID || models[0].Available {
 		t.Fatalf("supported but unpriced explicit combination must not be available: %#v", models)
 	}
-	catalog, err := s.cloudAgentModelList(&intent)
+	catalog, err := s.cloudAgentModelList(testGroupUserID(s), &intent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +751,7 @@ func TestCloudAgentImageCatalogRejectsUnpricedExplicitCombination(t *testing.T) 
 	if strings.Contains(string(encoded), "\"logicalModelId\":\""+imageModel.ID+"\"") {
 		t.Fatalf("agent exposed a model with no price tier for the explicit combination: %s", encoded)
 	}
-	if _, err := s.ResolveLogicalModel(imageModel.ID, intent); err == nil {
+	if _, err := s.ResolveLogicalModel(nil, imageModel.ID, intent); err == nil {
 		t.Fatal("strict routing accepted an explicitly unpriced combination")
 	}
 }
@@ -787,7 +840,7 @@ func TestCloudAgentMediaDraftReuseLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			a.DraftRunID, a.SnapshotHash = "next-run", cloudAgentCanvasHash(doc)
-			_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", a)
+			_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", &a)
 			if (err == nil) != tc.allowed {
 				t.Fatalf("allowed=%v error=%v", tc.allowed, err)
 			}
@@ -1076,13 +1129,23 @@ func TestCloudAgentStopKeepsSubmittedMediaTask(t *testing.T) {
 	if !notice {
 		t.Fatal("stop did not tell the user the billed media continues")
 	}
+	var beforeBills int64
+	if err := db.Model(&model.BillingOrder{}).Count(&beforeBills).Error; err != nil {
+		t.Fatal(err)
+	}
+	var deleteError *AppError
+	if err := s.DeleteUserCanvasProject("user", "agent-canvas"); !errors.As(err, &deleteError) || deleteError.Reason != "canvas_agent_busy" {
+		t.Fatalf("submitted media did not prevent canvas deletion: %v", err)
+	}
 	if err := db.Create(&model.Resource{ID: "stop-output", UserID: "user", Kind: "video", Status: "ready", MimeType: "video/mp4"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Model(&model.Task{}).Where("id = ?", taskID).Updates(map[string]any{"status": model.TaskStatusSucceeded, "result_json": `{"mode":"video","video":{"storageKey":"resource:stop-output"}}`}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := s.advanceCloudAgentByID("user", run.ID); err != nil {
+	// The production Pi recovery path, rather than the legacy scheduler, owns
+	// this terminal cleanup after a restart or interrupted cancellation request.
+	if err := s.runCloudAgentPiSession(context.Background(), "user", run.ID); err != nil {
 		t.Fatal(err)
 	}
 	run, state = agentInterjectionState(t, s, run.ID)
@@ -1094,6 +1157,19 @@ func TestCloudAgentStopKeepsSubmittedMediaTask(t *testing.T) {
 	nodes, _ := creationObjects(doc["nodes"])
 	if meta := nodes[a.NodeID]["metadata"].(map[string]any); meta["status"] != "success" {
 		t.Fatalf("finished media was not written back: %+v", meta["status"])
+	}
+	if err := s.DeleteUserCanvasProject("user", "agent-canvas"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runCloudAgentPiSession(context.Background(), "user", run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.repo.CanvasProjectForUser("user", "agent-canvas"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("late cleanup resurrected deleted canvas: %v", err)
+	}
+	var afterBills int64
+	if err := db.Model(&model.BillingOrder{}).Count(&afterBills).Error; err != nil || afterBills != beforeBills {
+		t.Fatalf("stop/recovery/delete billed twice: before=%d after=%d err=%v", beforeBills, afterBills, err)
 	}
 }
 

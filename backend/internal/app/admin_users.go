@@ -24,12 +24,35 @@ func (s *Service) RequireAdmin(user *model.User) error {
 	return nil
 }
 
+func (s *Service) AdminClearAgentHistory(actor *model.User, userID string) (int64, error) {
+	if err := s.RequireAdmin(actor); err != nil {
+		return 0, err
+	}
+	var freedBytes int64
+	err := s.repo.Transaction(func(tx *repository.Repository) error {
+		var err error
+		freedBytes, err = tx.ClearIdleAgentHistory(userID)
+		if err != nil {
+			return err
+		}
+		event, err := newAdminAuditEvent(actor, "user.agent_history.clear", "user", userID, "清理 Agent 全部历史", map[string]int64{"freedBytes": freedBytes})
+		if err != nil {
+			return err
+		}
+		return tx.AppendAdminAudit(event)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return freedBytes, nil
+}
+
 func (s *Service) AdminUsers(actor *model.User, query AdminListQuery) (*AdminUserPage, error) {
 	if err := s.RequireAdmin(actor); err != nil {
 		return nil, err
 	}
 	page, limit := normalizeAdminPage(query.Page, query.Limit)
-	users, total, err := s.repo.AdminUsers(query.Keyword, model.UserRole(query.Type), model.UserStatus(query.Status), limit, (page-1)*limit)
+	users, total, err := s.repo.AdminUsers(query.Keyword, model.UserRole(query.Type), model.UserStatus(query.Status), strings.ToLower(strings.TrimSpace(query.Group)), limit, (page-1)*limit)
 	if err != nil {
 		return nil, err
 	}
@@ -45,10 +68,25 @@ func (s *Service) AdminUsers(actor *model.User, query AdminListQuery) (*AdminUse
 	for _, account := range accounts {
 		accountByUserID[account.UserID] = account
 	}
+	totals, err := s.repo.UserCreditTotals(userIDs)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]AdminUser, 0, len(users))
 	for _, user := range users {
 		account := accountByUserID[user.ID]
-		result = append(result, AdminUser{User: user, AvailableMicrocredits: account.AvailableMicrocredits, ReservedMicrocredits: account.ReservedMicrocredits})
+		total := totals[user.ID]
+		result = append(result, AdminUser{
+			User:                       user,
+			AvailableMicrocredits:      account.AvailableMicrocredits,
+			ReservedMicrocredits:       account.ReservedMicrocredits,
+			ImageAvailableMicrocredits: account.ImageAvailableMicrocredits,
+			ImageReservedMicrocredits:  account.ImageReservedMicrocredits,
+			VideoAvailableMicrocredits: account.VideoAvailableMicrocredits,
+			VideoReservedMicrocredits:  account.VideoReservedMicrocredits,
+			RechargedMicrocredits:      total.RechargedMicrocredits,
+			ConsumedMicrocredits:       total.ConsumedMicrocredits,
+		})
 	}
 	return &AdminUserPage{Users: result, Total: total, Page: page, Limit: limit}, nil
 }
@@ -135,6 +173,10 @@ func (s *Service) CreateAdminUser(actor *model.User, req CreateAdminUserRequest)
 			return nil, err
 		}
 	}
+	groupCode, err := s.requireExistingUserGroup(req.UserGroup)
+	if err != nil {
+		return nil, err
+	}
 	passwordHash, err := hashPassword(req.Password)
 	if err != nil {
 		return nil, err
@@ -147,6 +189,7 @@ func (s *Service) CreateAdminUser(actor *model.User, req CreateAdminUserRequest)
 		DisplayName:  displayName,
 		Role:         req.Role,
 		Status:       req.Status,
+		UserGroup:    groupCode,
 		PasswordHash: passwordHash,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -242,11 +285,21 @@ func (s *Service) UpdateUser(actor *model.User, userID string, req UpdateUserReq
 	}
 	user.Role = nextRole
 	user.Status = nextStatus
+	if req.IsPromoter != nil {
+		user.IsPromoter = *req.IsPromoter
+	}
+	if req.UserGroup != nil {
+		groupCode, groupErr := s.requireExistingUserGroup(*req.UserGroup)
+		if groupErr != nil {
+			return nil, groupErr
+		}
+		user.UserGroup = groupCode
+	}
 	user.UpdatedAt = time.Now()
 	if err := s.repo.Save(user); err != nil {
 		return nil, err
 	}
-	if err := s.appendAdminAudit(actor, "user.update", "user", user.ID, "更新用户账号状态或资料", map[string]any{"role": user.Role, "status": user.Status}); err != nil {
+	if err := s.appendAdminAudit(actor, "user.update", "user", user.ID, "更新用户账号状态或资料", map[string]any{"role": user.Role, "status": user.Status, "isPromoter": user.IsPromoter, "userGroup": normalizeUserGroupCode(user.UserGroup)}); err != nil {
 		return nil, err
 	}
 	return user, nil

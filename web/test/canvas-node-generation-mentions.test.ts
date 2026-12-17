@@ -92,7 +92,10 @@ describe("canvas node generation position mentions", () => {
         const child = node("child", CanvasNodeType.Image, "");
         child.metadata = { batchRootId: root.id };
         const nodes = [a, b, root, child];
-        const connections = [{ id: "a-root", fromNodeId: a.id, toNodeId: root.id }, { id: "group", fromNodeId: root.id, toNodeId: child.id }];
+        const connections = [
+            { id: "a-root", fromNodeId: a.id, toNodeId: root.id },
+            { id: "group", fromNodeId: root.id, toNodeId: child.id },
+        ];
         expect(getGenerationResourceNodes(child.id, nodes, connections).map((item) => item.id)).toEqual(["a"]);
         expect(getGenerationResourceNodes(child.id, nodes, [...connections, { id: "b-child", fromNodeId: b.id, toNodeId: child.id }, { id: "b-child-duplicate", fromNodeId: b.id, toNodeId: child.id }]).map((item) => item.id)).toEqual(["b"]);
         root.metadata = { isBatchRoot: true, batchRootId: child.id };
@@ -114,7 +117,11 @@ describe("canvas node generation position mentions", () => {
         ];
         const context = buildNodeGenerationContext(child.id, nodes, connections, child.metadata.composerContent!, []);
         expect(context.referenceImages.map((image) => image.id)).toEqual([a.id, b.id]);
-        expect(buildCanvasResourceReferences(nodes, connections, child.id).filter((ref) => ref.active).map((ref) => ref.nodeId)).toEqual([a.id, b.id]);
+        expect(
+            buildCanvasResourceReferences(nodes, connections, child.id)
+                .filter((ref) => ref.active)
+                .map((ref) => ref.nodeId),
+        ).toEqual([a.id, b.id]);
     });
 
     test("Agent 保存的素材引用块在编辑器和再次提交时保持相同编号", () => {
@@ -122,7 +129,7 @@ describe("canvas node generation position mentions", () => {
         const character = node("character", CanvasNodeType.Image, "data:image/png;base64,a");
         const wig = node("wig", CanvasNodeType.Image, "data:image/png;base64,b");
         const voice = node("voice", CanvasNodeType.Audio, "data:audio/mpeg;base64,c");
-        const note = node("note", CanvasNodeType.Markdown, "导演方案");
+        const note = node("note", CanvasNodeType.Text, "导演方案");
         const prompt = "一镜到底\n\n【资产参考】\n人物：@图片1\n假发：@图片2\n声音：@音频1";
         target.metadata = { composerContent: prompt, prompt, referenceNodeIds: [character.id, voice.id, wig.id] };
         const nodes = [target, wig, voice, note, character];
@@ -130,7 +137,10 @@ describe("canvas node generation position mentions", () => {
         const references = buildCanvasResourceReferences(nodes, connections, target.id).filter((reference) => reference.active);
 
         expect(Object.fromEntries(references.map((reference) => [reference.nodeId, reference.label]))).toEqual({
-            character: "图片1", wig: "图片2", voice: "音频1", note: "文本1",
+            character: "图片1",
+            wig: "图片2",
+            voice: "音频1",
+            note: "文本1",
         });
         const context = buildNodeGenerationContext(target.id, nodes, connections, prompt, [], true);
         expect(context.referenceImages.map((reference) => reference.id)).toEqual([character.id, wig.id]);
@@ -161,7 +171,9 @@ describe("canvas node generation position mentions", () => {
 
     test("无法解析的画布引用会阻止静默降级为文生图", () => {
         const target = targetNode();
-        expect(() => buildNodeGenerationContext(target.id, [target], [], "将 @图片1 图片变清晰", [])).toThrow("@图片1 没有对应的画布资源");
+        for (const mention of ["@图片1", "@音频1", "@视频1"]) {
+            expect(() => buildNodeGenerationContext(target.id, [target], [], `引用 ${mention} 生成`, [])).toThrow(`${mention} 没有对应的画布资源`);
+        }
     });
 
     test("同一个 @图片1 在换线后自动指向新的第一张图片", () => {

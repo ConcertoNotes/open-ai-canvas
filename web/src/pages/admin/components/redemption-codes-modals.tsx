@@ -1,9 +1,11 @@
 // 兑换码批次的创建抽屉、生成结果与批次明细弹窗。
 
-import { App, Button, Drawer, Form, Input, InputNumber, Modal, Popconfirm, Space } from "antd";
+import { App, Button, Form, Input, InputNumber, Popconfirm, Segmented, Space, Switch } from "antd";
+import { AdminDrawer, AdminModal } from "@/pages/admin/ui/overlays";
+import { AdminFieldTag, AdminRecordCell, AdminRecordFacts, AdminRecordTime } from "../ui/record";
 import { Ban, Copy, KeyRound, TicketCheck } from "lucide-react";
 import { formatCredits } from "@/constant/credits";
-import { type AdminRedeemCode, disableAdminRedeemCode, listAdminRedeemBatchCodes, type RedeemBatch } from "@/services/api/wallet";
+import { disableAdminRedeemCode, listAdminRedeemBatchCodes, redeemCapabilityLabel, type AdminRedeemCode, type RedeemAllowedCapability, type RedeemBatch } from "@/services/api/wallet";
 import { AdminDataTable, AdminExportButton, AdminStatusBadge, AdminTableEmpty } from "./admin-ui";
 import { useEffect, useRef, useState } from "react";
 import { type ColumnsType } from "antd/es/table";
@@ -17,7 +19,6 @@ import {
     MICRO_CREDITS_PER_CREDIT,
     type PendingRedeemBatch,
     type RedeemFormValues,
-    emptyBatchSummary,
     formatTime,
     isMutationResultUncertain,
     renderCodeStatus,
@@ -48,14 +49,17 @@ export function CreateRedeemBatchDrawer({
     onPendingChange: (values: PendingRedeemBatch | null) => void;
     onConfirm: () => void;
 }) {
+    const watchedOnePerUser = Form.useWatch("onePerUser", form);
+    const watchedAllowedCapability = Form.useWatch("allowedCapability", form) as RedeemAllowedCapability | undefined;
+    const watchedExpiresAt = Form.useWatch("expiresAt", form) as string | undefined;
     return (
         <>
-            <Drawer
+            <AdminDrawer
                 title="生成兑换码批次"
                 open={open && !pending}
                 size="min(600px, 100vw)"
                 onClose={onClose}
-                rootClassName="admin-drawer admin-redemption-drawer"
+                rootClassName="admin-redemption-drawer"
                 destroyOnHidden
                 mask={{ closable: !creating && !pending }}
                 keyboard={!creating && !pending}
@@ -132,6 +136,25 @@ export function CreateRedeemBatchDrawer({
                         >
                             <Input type="datetime-local" aria-label="批次过期时间" />
                         </Form.Item>
+                        <Form.Item name="allowedCapability" label="可用能力范围" extra="可选。限制本次卡密积分仅能用于图片或视频（充值渠道通用积分无限制，Agent 对话也不受限制）。">
+                            <Segmented
+                                block
+                                options={[
+                                    { label: "无限制", value: "" },
+                                    { label: "仅限图片", value: "image" },
+                                    { label: "仅限视频", value: "video" },
+                                ]}
+                            />
+                        </Form.Item>
+                        <div className="mb-5 flex items-center justify-between gap-4 rounded-lg border border-[var(--admin-card-border)] px-3.5 py-2.5">
+                            <div className="min-w-0">
+                                <div className="text-[13px] font-medium text-[var(--admin-text-primary)]">限制单账号兑换次数</div>
+                                <div className="mt-0.5 text-xs text-[var(--admin-text-muted)]">{watchedOnePerUser ? "已开启：同一账号在本批次内最多兑换 1 次" : "未限制：同一账号可兑换本批次多个兑换码"}</div>
+                            </div>
+                            <Form.Item name="onePerUser" valuePropName="checked" noStyle>
+                                <Switch aria-label="限制单账号兑换次数" />
+                            </Form.Item>
+                        </div>
                         <Form.Item name="note" label="批次备注" extra="用于列表检索和后续追溯，不会展示给兑换用户。">
                             <Input.TextArea rows={3} maxLength={500} showCount placeholder="例如：2026 年秋季活动发放" />
                         </Form.Item>
@@ -148,12 +171,24 @@ export function CreateRedeemBatchDrawer({
                                 <dt>批次总面值</dt>
                                 <dd>{draftTotal !== null ? formatCredits(draftTotal) : "--"}</dd>
                             </div>
+                            <div>
+                                <dt>可用范围</dt>
+                                <dd>{redeemCapabilityLabel(watchedAllowedCapability)}</dd>
+                            </div>
+                            <div>
+                                <dt>账号限兑</dt>
+                                <dd>{watchedOnePerUser ? "单账号限兑 1 次" : "不限次数"}</dd>
+                            </div>
+                            <div>
+                                <dt>有效期</dt>
+                                <dd>{watchedExpiresAt ? watchedExpiresAt.replace("T", " ") : "永久有效"}</dd>
+                            </div>
                         </dl>
                     </section>
                 </Form>
-            </Drawer>
+            </AdminDrawer>
 
-            <Modal
+            <AdminModal
                 title="确认生成兑换码批次"
                 open={Boolean(pending)}
                 okText="确认生成"
@@ -167,7 +202,6 @@ export function CreateRedeemBatchDrawer({
                 closable={!creating}
                 keyboard={!creating}
                 destroyOnHidden
-                rootClassName="admin-modal-root"
             >
                 {pending ? (
                     <div className="admin-operation-confirmation">
@@ -189,6 +223,14 @@ export function CreateRedeemBatchDrawer({
                                 <dt>过期时间</dt>
                                 <dd>{pending.expiresAt ? formatTime(pending.expiresAt) : "永久有效"}</dd>
                             </div>
+                            <div>
+                                <dt>可用范围</dt>
+                                <dd>{redeemCapabilityLabel(pending.allowedCapability)}</dd>
+                            </div>
+                            <div>
+                                <dt>账号限兑</dt>
+                                <dd>{pending.onePerUser ? "单账号限兑 1 次" : "不限次数"}</dd>
+                            </div>
                             <div className="is-wide">
                                 <dt>批次备注</dt>
                                 <dd>{pending.note || "未填写"}</dd>
@@ -196,7 +238,7 @@ export function CreateRedeemBatchDrawer({
                         </dl>
                     </div>
                 ) : null}
-            </Modal>
+            </AdminModal>
         </>
     );
 }
@@ -225,12 +267,11 @@ export function GeneratedCodesModal({ codes, batchId, onClose }: { codes: string
         }
     };
     return (
-        <Modal
+        <AdminModal
             title={`已生成 ${codes.length} 个兑换码`}
             open={codes.length > 0}
             onCancel={onClose}
             destroyOnHidden
-            rootClassName="admin-modal-root"
             footer={
                 <Space>
                     <Button onClick={onClose}>完成</Button>
@@ -256,11 +297,11 @@ export function GeneratedCodesModal({ codes, batchId, onClose }: { codes: string
                 </p>
             ) : null}
             <Input.TextArea aria-label="新生成的兑换码预览" value={previewContent} readOnly autoSize={{ minRows: 10, maxRows: 18 }} className="font-mono text-xs" />
-        </Modal>
+        </AdminModal>
     );
 }
 
-export function RedeemBatchCodesModal({ batch, onClose, onBatchChanged }: { batch: RedeemBatch | null; onClose: () => void; onBatchChanged: () => void | Promise<unknown> }) {
+export function RedeemBatchCodesDrawer({ batch, onClose, onBatchChanged }: { batch: RedeemBatch | null; onClose: () => void; onBatchChanged: () => void | Promise<unknown> }) {
     const { message } = App.useApp();
     const [batchSummary, setBatchSummary] = useState<RedeemBatch | null>(batch);
     const [codes, setCodes] = useState<AdminRedeemCode[]>([]);
@@ -358,7 +399,7 @@ export function RedeemBatchCodesModal({ batch, onClose, onBatchChanged }: { batc
     const columns: ColumnsType<AdminRedeemCode> = [
         {
             title: "兑换码",
-            width: 330,
+            width: 310,
             render: (_, item) => (
                 <div className="flex items-center gap-2">
                     <code className="min-w-0 flex-1 truncate text-xs">{item.code || `明文不可恢复 ····${item.codeSuffix}`}</code>
@@ -366,22 +407,19 @@ export function RedeemBatchCodesModal({ batch, onClose, onBatchChanged }: { batc
                 </div>
             ),
         },
-        { title: "状态", dataIndex: "status", width: 110, align: "center", render: renderCodeStatus },
         {
             title: "核销用户",
-            width: 190,
+            width: 150,
             render: (_, item) =>
                 item.redeemedBy ? (
-                    <div>
-                        <div className="text-sm">{item.redeemedDisplayName || item.redeemedUsername || item.redeemedBy}</div>
-                        <div className="truncate text-xs text-foreground/40">{item.redeemedUsername ? `@${item.redeemedUsername}` : item.redeemedBy}</div>
-                    </div>
+                    <AdminRecordCell primary={item.redeemedDisplayName || item.redeemedUsername || item.redeemedBy} secondary={item.redeemedUsername ? `@${item.redeemedUsername}` : item.redeemedDisplayName ? item.redeemedBy : undefined} />
                 ) : (
                     <span className="text-foreground/35">--</span>
                 ),
         },
-        { title: "核销时间", dataIndex: "redeemedAt", width: 180, align: "center", render: formatTime },
+        { title: "核销时间", dataIndex: "redeemedAt", width: 125, render: (value?: string) => (value ? <AdminRecordTime value={value} /> : "—") },
         { title: "核销 IP", dataIndex: "redeemedIp", width: 150, align: "center", render: (value) => value || <span className="text-foreground/35">--</span> },
+        { title: "状态", dataIndex: "status", width: 100, render: renderCodeStatus },
         {
             title: "操作",
             width: 90,
@@ -405,75 +443,92 @@ export function RedeemBatchCodesModal({ batch, onClose, onBatchChanged }: { batc
     ];
 
     return (
-        <Modal
+        <AdminDrawer
+            detail
             title={batchSummary ? `兑换码明细 · ${batchSummary.note || formatTime(batchSummary.createdAt)}` : "兑换码明细"}
             open={Boolean(batch)}
-            onCancel={() => {
+            onClose={() => {
                 if (!detailsMutating) onClose();
             }}
             destroyOnHidden
             mask={{ closable: !detailsMutating }}
             keyboard={!detailsMutating}
-            closable={!detailsMutating}
+            closable={detailsMutating ? false : { placement: "end" }}
             footer={
-                <Space>
+                <div className="flex justify-end gap-2">
                     <Button icon={<Copy className="size-4" />} disabled={loading || detailsMutating || !codes.some((item) => item.code)} onClick={() => void copyPage()}>
                         复制本页
                     </Button>
                     <Button type="primary" disabled={detailsMutating} onClick={onClose}>
                         关闭
                     </Button>
-                </Space>
+                </div>
             }
-            width={1080}
-            rootClassName="admin-modal-root"
         >
             {!plaintextAvailable ? <div className="admin-redemption-sensitive-notice is-warning">该批次创建于加密回看功能上线前，系统当时只保存了哈希，无法恢复完整明文；核销状态和审计信息仍可查看。</div> : null}
-            <div className="admin-redemption-detail-summary">
-                <BatchStatusDistribution batch={batchSummary || batch || emptyBatchSummary} />
-                <span>单码 {formatCredits(batchSummary?.amountMicrocredits ?? batch?.amountMicrocredits ?? 0)} 积分</span>
-                <span>总数 {batchSummary?.count ?? batch?.count ?? 0}</span>
-                <span>{batchSummary?.expiresAt || batch?.expiresAt ? `到期 ${formatTime(batchSummary?.expiresAt || batch?.expiresAt)}` : "永久有效"}</span>
-                <span>创建 {formatTime(batchSummary?.createdAt || batch?.createdAt)}</span>
-                <code>批次 {String(batchSummary?.id || batch?.id || "").slice(0, 8)}</code>
-            </div>
-            <div className={`admin-modal-data-table-shell${detailsMutating ? " is-mutating" : ""}`}>
-                <AdminDataTable
-                    toolbar={
-                        <Select<DetailStatus>
-                            aria-label="按兑换码状态筛选"
-                            className="w-32"
-                            disabled={detailsMutating}
-                            value={status}
-                            onChange={(value) => {
-                                setStatus(value);
-                                setPage(1);
-                            }}
-                            options={(Object.entries(DETAIL_STATUS_LABELS) as Array<[DetailStatus, string]>).map(([value, label]) => ({ value, label }))}
+            {batchSummary && (
+                <div className="admin-record-layout">
+                    <div className="space-y-5">
+                        <AdminRecordFacts
+                            title="批次概要"
+                            entries={[
+                                ["批次编号", batchSummary.id],
+                                ["批次备注", batchSummary.note || "未备注"],
+                                ["创建时间", formatTime(batchSummary.createdAt)],
+                                ["过期时间", batchSummary.expiresAt ? formatTime(batchSummary.expiresAt) : <AdminFieldTag>永久有效</AdminFieldTag>],
+                                ["单码积分", formatCredits(batchSummary.amountMicrocredits)],
+                                ["兑换码总数", batchSummary.count],
+                                ["可用能力", redeemCapabilityLabel(batchSummary.allowedCapability)],
+                                ["兑换限制", batchSummary.onePerUser ? "单账号限兑 1 次" : "不限账号兑换次数"],
+                            ]}
                         />
-                    }
-                    toolbarActive={status !== "all"}
-                    onReset={() => {
-                        if (detailsMutating) return;
-                        setStatus("all");
-                        setPage(1);
-                    }}
-                    table={{ className: "app-data-table", rowKey: "id", size: "small", loading, columns, dataSource: codes, pagination: false, scroll: { x: 960 } }}
-                    empty={<AdminTableEmpty filtered={status !== "all"} title={detailError ? "明细读取失败" : status === "all" ? "暂无兑换码" : undefined} description={detailError || undefined} />}
-                    footer={
-                        <PaginationBar
-                            alwaysShow
-                            current={page}
-                            pageSize={pageSize}
-                            total={total}
-                            onChange={(nextPage, nextSize) => {
-                                setPage(nextSize !== pageSize ? 1 : nextPage);
-                                setPageSize(nextSize);
-                            }}
-                        />
-                    }
-                />
-            </div>
-        </Modal>
+                        <section className="admin-record-section">
+                            <h2>状态分布</h2>
+                            <BatchStatusDistribution batch={batchSummary} />
+                        </section>
+                    </div>
+                    <section className="admin-record-section">
+                        <h2>兑换码记录</h2>
+                        <div className={`admin-modal-data-table-shell${detailsMutating ? " is-mutating" : ""}`}>
+                            <AdminDataTable
+                                toolbar={
+                                    <Select<DetailStatus>
+                                        aria-label="按兑换码状态筛选"
+                                        className="w-32"
+                                        disabled={detailsMutating}
+                                        value={status}
+                                        onChange={(value) => {
+                                            setStatus(value);
+                                            setPage(1);
+                                        }}
+                                        options={(Object.entries(DETAIL_STATUS_LABELS) as Array<[DetailStatus, string]>).map(([value, label]) => ({ value, label }))}
+                                    />
+                                }
+                                toolbarActive={status !== "all"}
+                                onReset={() => {
+                                    if (detailsMutating) return;
+                                    setStatus("all");
+                                    setPage(1);
+                                }}
+                                table={{ className: "app-data-table", rowKey: "id", size: "small", loading, columns, dataSource: codes, pagination: false, scroll: { x: 960 } }}
+                                empty={<AdminTableEmpty filtered={status !== "all"} title={detailError ? "明细读取失败" : status === "all" ? "暂无兑换码" : undefined} description={detailError || undefined} />}
+                                footer={
+                                    <PaginationBar
+                                        alwaysShow
+                                        current={page}
+                                        pageSize={pageSize}
+                                        total={total}
+                                        onChange={(nextPage, nextSize) => {
+                                            setPage(nextSize !== pageSize ? 1 : nextPage);
+                                            setPageSize(nextSize);
+                                        }}
+                                    />
+                                }
+                            />
+                        </div>
+                    </section>
+                </div>
+            )}
+        </AdminDrawer>
     );
 }

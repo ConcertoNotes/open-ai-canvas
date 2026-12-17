@@ -28,6 +28,13 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
         Element: dom.Element,
         Node: dom.Node,
         SVGElement: dom.SVGElement,
+        HTMLAnchorElement: dom.HTMLAnchorElement,
+        Event: dom.Event,
+        CustomEvent: dom.CustomEvent,
+        ResizeObserver: dom.ResizeObserver,
+        MutationObserver: dom.MutationObserver,
+        requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+        cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
         getComputedStyle: dom.getComputedStyle.bind(dom),
         IS_REACT_ACT_ENVIRONMENT: true,
     })) {
@@ -55,8 +62,12 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
             throw new Error("unexpected asset creation");
         },
     }));
-    mock.module("@/stores/use-asset-store", () => ({ useAssetStore }));
+
+    const actualAssets = await import("../src/stores/use-asset-store");
+    mock.module("@/stores/use-asset-store", () => ({ ...actualAssets, useAssetStore }));
+    const actualSync = await import("../src/services/user-data-sync");
     mock.module("@/services/user-data-sync", () => ({
+        ...actualSync,
         loadAssetsForUse: async () => {},
         saveRemoteUserDataNow: async () => {},
         hasRemoteUserDataSyncSession: () => false,
@@ -76,7 +87,7 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
         },
         CreationEmptySuggest: () => null,
         CreationHistoryDrawer: () => null,
-        CreationModeTabs: () => null,
+        CreationModeCard: () => null,
         CreationWorkspaceToolbar: () => null,
         creationAssetCategoryLabels: {},
         CreationMessageView: ({ item }: { item: CreationMessage }) => <pre data-message-id={item.id}>{JSON.stringify(item)}</pre>,
@@ -85,7 +96,9 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
     mock.module("@/pages/create/creation-agent-entry", () => ({ CreationAgentEntry: () => null }));
     mock.module("@/pages/create/creation-login-dialog", () => ({ CreationLoginDialog: () => null }));
 
+    mock.module("@/components/layout/team-space-directory", () => ({ PersonalSpaceCreditOverview: () => null }));
     const lifecycle = await import("../src/services/generation-consumer-lifecycle");
+    const retry = await import("../src/lib/canvas/canvas-project-generation");
     const dedupe = await import("../src/services/generation-consumer-dedupe");
     const assetSync = await import("../src/services/project-asset-sync");
     const observers = new Set<{ ids: string[]; receive: (task: GenerationTask) => void }>();
@@ -94,6 +107,8 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
     const materialize = async (task: GenerationTask) => ({ ...task, outputs: task.outputs?.map((output) => ({ ...output, materializedAssetId: `asset-${task.id}` })) });
     mock.module("@/pages/create/creation-runtime", () => ({
         ...lifecycle,
+        ...retry,
+        isGenerationTaskTerminalError: () => false,
         ...dedupe,
         generationTaskMaterializedUrls: assetSync.generationTaskMaterializedUrls,
         generationTaskMaterializedStorageKeys: assetSync.generationTaskMaterializedStorageKeys,
@@ -126,11 +141,15 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
         },
     }));
     const { App } = await import("antd");
+    const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const { MemoryRouter } = await import("react-router");
     const { useUserStore } = await import("../src/stores/use-user-store");
     const { useConfigStore, defaultConfig, createModelChannel, encodeChannelModel } = await import("../src/stores/use-config-store");
     const { useCreationPreferencesStore } = await import("../src/stores/use-creation-preferences-store");
     const { default: CreatePage } = await import("../src/pages/create");
+    const { clearCreationConversationSnapshot } = await import("../src/services/creation-conversation-snapshot");
+    const { CREATION_HISTORY_SYNC_KEY } = await import("../src/services/creation-history-sync");
     const { CREATION_CONVERSATIONS_KEY } = await import("../src/services/creation-conversation-store");
     useUserStore.setState({ hydrated: true });
 
@@ -169,6 +188,9 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
     }
     async function fixture(initial: CreationConversation, alreadyAttached = false) {
         attachmentAlreadyApplied = alreadyAttached;
+
+        storage.clear();
+        clearCreationConversationSnapshot();
         storage.set(CREATION_CONVERSATIONS_KEY, JSON.stringify([initial]));
         const host = document.createElement("div");
         document.body.append(host);
@@ -177,9 +199,11 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
         await act(async () => {
             root.render(
                 <App>
-                    <MemoryRouter>
-                        <CreatePage />
-                    </MemoryRouter>
+                    <QueryClientProvider client={client}>
+                        <MemoryRouter>
+                            <CreatePage />
+                        </MemoryRouter>
+                    </QueryClientProvider>
                 </App>,
             );
         });
@@ -188,7 +212,7 @@ if (!process.env.CREATION_RECOVERY_PAGE_CHILD) {
         return {
             message: () => JSON.parse(host.querySelector('[data-message-id="message-1"]')!.textContent!) as CreationMessage,
             latestMessage: () => JSON.parse([...host.querySelectorAll("[data-message-id]")].at(-1)!.textContent!) as CreationMessage,
-            persisted: () => (JSON.parse(storage.get(CREATION_CONVERSATIONS_KEY)!) as CreationConversation[])[0],
+            persisted: () => (JSON.parse(storage.get(CREATION_HISTORY_SYNC_KEY)!).conversations as CreationConversation[])[0],
             push: async (task: GenerationTask) => {
                 await act(async () => {
                     for (const observer of observers) if (observer.ids.includes(task.id)) observer.receive(task);

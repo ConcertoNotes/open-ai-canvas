@@ -63,6 +63,21 @@ func TestRegisterAcceptedTermsCreatesFirstAdmin(t *testing.T) {
 	}
 }
 
+func TestPasswordLoginAfterRegistration(t *testing.T) {
+	svc, db := newRegistrationTestService(t)
+	hash, err := HashPassword("strong-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := model.User{ID: "existing-user", Username: "existing-user", PasswordHash: hash, Role: model.UserRoleUser, Status: model.UserStatusActive}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login(LoginRequest{Username: user.Username, Password: "strong-password"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRegisterAcceptedTermsCreatesEmailUser(t *testing.T) {
 	svc, db := newRegistrationTestService(t)
 	if err := db.Create(&model.User{ID: "admin", Username: "admin", Role: model.UserRoleAdmin, Status: model.UserStatusActive}).Error; err != nil {
@@ -76,7 +91,7 @@ func TestRegisterAcceptedTermsCreatesEmailUser(t *testing.T) {
 		code = codeFromEmailBody(body)
 		return nil
 	})
-	if err := svc.SendRegistrationEmailCode("member@example.com"); err != nil {
+	if err := svc.SendRegistrationEmailCode(EmailCodeRequest{Email: "member@example.com"}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := svc.Register(RegisterRequest{Username: "member", Email: "member@example.com", EmailCode: code, Password: "password", AcceptedTerms: true})

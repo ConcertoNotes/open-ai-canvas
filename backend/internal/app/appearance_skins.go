@@ -1,9 +1,14 @@
 package app
 
 import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -11,9 +16,15 @@ import (
 
 const maxAppearanceSkinThemes = 16
 
+//go:embed appearance_theme_packs.json
+var appearanceThemePackDefinitions []byte
+
+var quotedAppearanceColor = regexp.MustCompile(`"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?"`)
+
 var (
-	appearanceSkinIDPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
-	appearanceColorPattern  = regexp.MustCompile(`^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$`)
+	appearanceSkinIDPattern  = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+	appearanceColorPattern   = regexp.MustCompile(`^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$`)
+	appearanceThemePackSkins = loadAppearanceThemePackSkins()
 )
 
 // AppearanceSkinModeTokens is deliberately an allowlist instead of arbitrary CSS.
@@ -116,15 +127,19 @@ type AppearanceSkinButtonFill struct {
 	Foreground  string `json:"foreground"`
 }
 
-func defaultAppearanceSkinButtons(gradient bool) AppearanceSkinButtons {
-	fill := AppearanceSkinButtonFill{
-		Mode: "solid", Angle: 115, Start: "#6554df", End: "#386fbc",
-		HoverStart: "#5744cf", HoverEnd: "#356bbb", ActiveStart: "#4938b8", ActiveEnd: "#2c5da5", Foreground: "#ffffff",
+// 主按钮默认使用皮肤主操作色的纯色墨；渐变色值只是管理员切到“渐变”时的初始值，
+// 取同色系上亮下暗，与 web/src/lib/skin-themes.ts 的 DEFAULT_BUTTON_FILLS 保持同值。
+func defaultAppearanceSkinButtons() AppearanceSkinButtons {
+	return AppearanceSkinButtons{
+		Light: AppearanceSkinButtonFill{
+			Mode: "solid", Angle: 180, Start: "#3f3f46", End: "#18181b",
+			HoverStart: "#52525b", HoverEnd: "#27272a", ActiveStart: "#27272a", ActiveEnd: "#09090b", Foreground: "#fafafa",
+		},
+		Dark: AppearanceSkinButtonFill{
+			Mode: "solid", Angle: 180, Start: "#ffffff", End: "#e4e4e7",
+			HoverStart: "#ffffff", HoverEnd: "#f4f4f5", ActiveStart: "#e4e4e7", ActiveEnd: "#d4d4d8", Foreground: "#18181b",
+		},
 	}
-	if gradient {
-		fill.Mode = "gradient"
-	}
-	return AppearanceSkinButtons{Light: fill, Dark: fill}
 }
 
 type AppearanceSkinTheme struct {
@@ -188,10 +203,65 @@ func defaultAppearanceSkinThemes() []AppearanceSkinTheme {
 	})
 	violet.Tokens.Components = appearanceSkinComponentPreset(7, 7, 12, 14, 9, 4)
 
-	studio.Tokens.Buttons = defaultAppearanceSkinButtons(false)
-	warm.Tokens.Buttons = defaultAppearanceSkinButtons(false)
-	violet.Tokens.Buttons = defaultAppearanceSkinButtons(false)
-	return []AppearanceSkinTheme{classic, studio, warm, violet}
+	studio.Tokens.Buttons = defaultAppearanceSkinButtons()
+	warm.Tokens.Buttons = defaultAppearanceSkinButtons()
+	violet.Tokens.Buttons = defaultAppearanceSkinButtons()
+	return append([]AppearanceSkinTheme{classic, studio, warm, violet}, appearanceThemePackSkins[:]...)
+}
+
+func loadAppearanceThemePackSkins() [2]AppearanceSkinTheme {
+	var definitions struct {
+		LongyingInk   AppearanceSkinTheme `json:"longyingInk"`
+		YunheXianguan AppearanceSkinTheme `json:"yunheXianguan"`
+	}
+	if err := json.Unmarshal(appearanceThemePackDefinitions, &definitions); err != nil {
+		panic(fmt.Errorf("decode bundled appearance theme packs: %w", err))
+	}
+	return [2]AppearanceSkinTheme{definitions.LongyingInk, definitions.YunheXianguan}
+}
+
+// 仅替换与版本 12 内置色板完全一致的 tokens。站点改名和十六进制颜色大小写不影响匹配。
+func upgradeStoredLongyingInk(themes []AppearanceSkinTheme, storedJSON string) {
+	const legacyDigest = "5745f05bb2ffdb6e810934796b8f6f17b34f28f51ad86bb316e8c44794cdaef9"
+	current := &appearanceThemePackSkins[0]
+	i := slices.IndexFunc(themes, func(s AppearanceSkinTheme) bool { return s.ID == current.ID })
+	if i < 0 || themes[i].Tokens == current.Tokens {
+		return
+	}
+	var stored struct {
+		SkinThemes []json.RawMessage `json:"skinThemes"`
+	}
+	if err := json.Unmarshal([]byte(storedJSON), &stored); err != nil || i >= len(stored.SkinThemes) {
+		return
+	}
+	var candidate struct {
+		Tokens map[string]any `json:"tokens"`
+	}
+	if err := json.Unmarshal(stored.SkinThemes[i], &candidate); err != nil {
+		return
+	}
+	encoded, err := json.Marshal(candidate.Tokens)
+	if err != nil {
+		return
+	}
+	normalized := quotedAppearanceColor.ReplaceAllFunc(encoded, bytes.ToLower)
+	if fmt.Sprintf("%x", sha256.Sum256(normalized)) == legacyDigest {
+		themes[i].Tokens = current.Tokens
+	}
+}
+
+// Existing sites can keep their own version of an imported skin and their
+// current selection. Once saved at the new version, deleted skins stay deleted.
+func appendMissingAppearanceThemePackSkins(themes []AppearanceSkinTheme) []AppearanceSkinTheme {
+	for _, bundled := range appearanceThemePackSkins {
+		if len(themes) >= maxAppearanceSkinThemes {
+			break
+		}
+		if !slices.ContainsFunc(themes, func(theme AppearanceSkinTheme) bool { return theme.ID == bundled.ID }) {
+			themes = append(themes, bundled)
+		}
+	}
+	return themes
 }
 
 func defaultClassicAppearanceSkin() AppearanceSkinTheme {
@@ -213,7 +283,7 @@ func defaultClassicAppearanceSkin() AppearanceSkinTheme {
 				AdminBackground: "#101010", AdminSurface: "#181818", AdminSubtle: "#202020", AdminStrong: "#2a2a2a", AuthBackground: "#08090c", AuthPanel: "#0b0c10", AuthCard: "#121318", AuthAccent: "#93c5fd", AuthMuted: "#8a8b91",
 			},
 			Components: appearanceSkinComponentPreset(6, 6, 12, 12, 8, 4),
-			Buttons:    defaultAppearanceSkinButtons(true),
+			Buttons:    defaultAppearanceSkinButtons(),
 		},
 	}
 }
@@ -279,7 +349,7 @@ func normalizeAppearanceSkinThemes(themes []AppearanceSkinTheme) []AppearanceSki
 		// Only a wholly absent legacy button block is upgraded. Partial or
 		// malformed submitted parameters remain invalid on the write path.
 		if result[index].Tokens.Buttons == (AppearanceSkinButtons{}) {
-			result[index].Tokens.Buttons = defaultAppearanceSkinButtons(result[index].Locked)
+			result[index].Tokens.Buttons = defaultAppearanceSkinButtons()
 		}
 		var fallback AppearanceSkinTokens
 		for _, builtin := range builtins {

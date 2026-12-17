@@ -191,7 +191,12 @@ func (s *Service) loadRouteCatalog() (*routeCatalogSnapshot, error) {
 // ResolveLogicalModel 将创作意图解析为一次可执行的路由快照。
 // 解析同时约束能力合同、启用状态、价格档和渠道协议；调用方不得在解析完成后自行替换其中任一供应链字段，
 // 否则会出现“目录显示可用、任务实际走另一条线路”的配置漂移。
-func (s *Service) ResolveLogicalModel(logicalModelID string, intent ModelRequestIntent) (*RoutedModel, error) {
+// access 为 nil 时不按用户分组过滤线路，只允许内部能力探测和离线迁移工具使用。
+func (s *Service) ResolveLogicalModel(access *userGroupAccess, logicalModelID string, intent ModelRequestIntent) (*RoutedModel, error) {
+	return s.resolveLogicalModel(access, logicalModelID, intent, "")
+}
+
+func (s *Service) resolveLogicalModel(access *userGroupAccess, logicalModelID string, intent ModelRequestIntent, requiredRouteID string) (*RoutedModel, error) {
 	snapshot, err := s.routeCatalogSnapshot()
 	if err != nil {
 		return nil, err
@@ -202,14 +207,24 @@ func (s *Service) ResolveLogicalModel(logicalModelID string, intent ModelRequest
 	}
 	intent = resolveModelRequestIntent(cached.ProductSpec, intent, cached.Defaults)
 	if parameters := cached.ProductSpec.ImageParameters; parameters != nil {
-		if _, err := resolveImageParameterValues(parameters, intent.Options); err != nil {
+		if _, err := resolveImageParameterValues(parameters, imageProtocolParameterValues(intent.Options)); err != nil {
 			return nil, err
 		}
 	}
 	if match := MatchCapability(cached.ProductSpec, intent); !match.Matched {
 		return nil, modelCapabilityMismatchError(match)
 	}
-	eligible := s.eligibleLogicalRoutes(cached.Routes, intent, nil, cached.Model.PricePolicy == "channel")
+	if requiredRouteID != "" {
+		var routes []cachedLogicalRoute
+		for _, route := range cached.Routes {
+			if route.Route.ID == requiredRouteID {
+				routes = append(routes, route)
+				break
+			}
+		}
+		cached.Routes = routes
+	}
+	eligible := s.eligibleLogicalRoutes(access, cached.Routes, intent, nil, cached.Model.PricePolicy == "channel")
 	if len(eligible) == 0 {
 		return nil, BadAuthRequest("当前模型暂时无法满足这组输入和参数")
 	}
@@ -224,11 +239,14 @@ func (s *Service) ResolveLogicalModel(logicalModelID string, intent ModelRequest
 	return &RoutedModel{LogicalModel: cached.Model, Revision: cached.Revision, Route: selected.Route, ChannelModel: selected.ChannelModel, CapabilitySpec: selected.CapabilitySpec, PriceTier: priceTier, Defaults: cached.Defaults, Intent: intent}, nil
 }
 
-func (s *Service) eligibleLogicalRoutes(routes []cachedLogicalRoute, intent ModelRequestIntent, tried map[string]bool, requirePriceTier bool) []cachedLogicalRoute {
+func (s *Service) eligibleLogicalRoutes(access *userGroupAccess, routes []cachedLogicalRoute, intent ModelRequestIntent, tried map[string]bool, requirePriceTier bool) []cachedLogicalRoute {
 	eligible := make([]cachedLogicalRoute, 0, len(routes))
 	maxPriority := math.MinInt
 	for _, route := range routes {
 		if !route.Route.Enabled || route.Route.Weight <= 0 || tried[route.Route.ID] || s.logicalRouteBlocked(route) {
+			continue
+		}
+		if access != nil && !access.allowsChannel(route.ChannelModel.ChannelID) {
 			continue
 		}
 		if match := MatchCapability(route.CapabilitySpec, intent); !match.Matched {
@@ -338,8 +356,8 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 		// 价格档按实际参考素材归类。供应商执行仍可使用 reference_to_video、extend
 		// 等细分操作；计价时视频参考优先归为视频生视频，其余图片参考无论数量
 		// 都归为图生视频。
-		if selector["operation"] == VideoProcessingOperationEnhance {
-			// 画质增强等处理任务保留自身 operation，价格档可单独按 enhance 定价。
+		if selector["operation"] == VideoProcessingOperationEnhance || selector["operation"] == VideoProcessingOperationDepth {
+			// 处理任务保留自身 operation，使用独立价格档。
 		} else if intent.Inputs["video"] > 0 {
 			selector["operation"] = "video_to_video"
 		} else if intent.Inputs["image"] > 0 {
@@ -348,8 +366,10 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 		if count := intent.Inputs["image"]; count > 0 {
 			selector["imageCount"] = strconv.Itoa(count)
 		}
-		if value := normalizeChannelModelTierResolution(fmt.Sprint(intent.Options["vquality"])); value != "*" {
-			selector["vquality"] = value
+		if raw := intent.Options["vquality"]; raw != nil {
+			if value := normalizeChannelModelTierResolution(fmt.Sprint(raw)); value != "*" {
+				selector["vquality"] = value
+			}
 		}
 		if seconds, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(intent.Options["videoSeconds"]))); err == nil && seconds > 0 {
 			selector["videoSeconds"] = strconv.Itoa(seconds)
@@ -366,7 +386,9 @@ func skuSelectorForIntent(intent ModelRequestIntent) map[string]string {
 				selector[name] = fmt.Sprint(value)
 			}
 		}
-		if intent.Inputs["image"] > 0 {
+		if intent.Operation == ImageOperationLayeredGeneration || intent.Operation == ImageOperationDecomposition {
+			selector["operation"] = intent.Operation
+		} else if intent.Inputs["image"] > 0 {
 			selector["operation"] = "image_to_image"
 		} else {
 			selector["operation"] = "text_to_image"

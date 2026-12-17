@@ -10,11 +10,22 @@ import type { CloudAgentChatMessage, CloudAgentPlanItem } from "@/components/can
 import { AGENT_APPROVAL_SUPERSEDED_BY_NODE } from "@/lib/canvas/agent-media-approval";
 import { agentToolRetry, mergeAgentToolRetry } from "@/lib/canvas/agent-tool-retry";
 import { agentErrorPresentation } from "@/lib/canvas/agent-error-presentation";
+import { mergeAgentMediaBatchProgress } from "@/lib/canvas/cloud-agent-media-batch";
 
 /** 待用户处理的 Agent 审批（面板状态与事件归约共用）。 */
 export type ApprovalState = { approvalId: string; detail: Record<string, unknown>; reason: string };
 
-const CANVAS_MUTATION_TOOLS = new Set(["canvas_apply_ops", "canvas_arrange_nodes", "canvas_create_storyboard", "canvas_edit_storyboard", "canvas_create_character", "canvas_edit_batch_table", "previs_scene_create", "previs_apply_patch"]);
+const CANVAS_MUTATION_TOOLS = new Set([
+    "canvas_apply_ops",
+    "canvas_arrange_nodes",
+    "canvas_build_board",
+    "canvas_create_storyboard",
+    "canvas_edit_storyboard",
+    "canvas_create_character",
+    "canvas_edit_batch_table",
+    "previs_scene_create",
+    "previs_apply_patch",
+]);
 
 export function positiveNumber(value: string) {
     const number = Number(value);
@@ -45,7 +56,6 @@ export function applyAgentEvent(
     setMessages: Dispatch<SetStateAction<CloudAgentChatMessage[]>>,
     setRun: Dispatch<SetStateAction<AgentRun | null>>,
     setApproval: Dispatch<SetStateAction<ApprovalState | null>>,
-    setPrompt?: Dispatch<SetStateAction<string>>,
     requestPreview?: (detail: Record<string, unknown>) => void,
 ) {
     const payload = event.payload || {};
@@ -67,6 +77,7 @@ export function applyAgentEvent(
                       spentCredits: Number(payload.spentCredits || 0),
                       step: Number(payload.step || 0),
                       approval: snapshotApproval,
+                      pendingPageObservation: payload.pendingPageObservation as AgentRun["pendingPageObservation"],
                   }
                 : current,
         );
@@ -104,6 +115,12 @@ export function applyAgentEvent(
                 }),
             );
         }
+        if (payload.decision === "approve") {
+            const preview = payload.preview as { kind?: string; title?: string } | undefined;
+            if (preview?.title && ["workspace_form", "workspace_canvas", "admin_channel", "drama_settings", "drama_shot"].includes(preview.kind || "")) {
+                setMessages((current) => appendUniqueMessage(current, { id: event.eventId, role: "system", text: `已同意${preview.title}` }));
+            }
+        }
         return;
     }
     if (event.type === "progress_summary") {
@@ -119,6 +136,22 @@ export function applyAgentEvent(
         setMessages((current) => upsertTextMessage(current, id, text, event.type === "reasoning_delta").map((item) => (item.id === id ? { ...item, reasoning: true } : item)));
         return;
     }
+    if (event.type === "media_batch_progress") {
+        const batchId = typeof payload.batchId === "string" ? payload.batchId : "";
+        if (!batchId) return;
+        const id = `media-batch-${event.runId}-${batchId}`;
+        setMessages((current) => {
+            const index = current.findIndex((entry) => entry.id === id);
+            const mediaBatch = mergeAgentMediaBatchProgress(index >= 0 ? current[index].mediaBatch : undefined, payload);
+            if (!mediaBatch) return current;
+            const message: CloudAgentChatMessage = { id, role: "tool", text: "", mediaBatch };
+            if (index < 0) return [...current, message];
+            const next = [...current];
+            next[index] = message;
+            return next;
+        });
+        return;
+    }
     if (event.type === "plan_updated" && Array.isArray(payload.items)) {
         const id = `plan-${event.runId}`;
         const planItems = payload.items as CloudAgentPlanItem[];
@@ -132,32 +165,50 @@ export function applyAgentEvent(
         });
         return;
     }
+    if (event.type === "page_observation_requested") {
+        setMessages((current) => appendUniqueMessage(current, { id: event.eventId, role: "system", text: text || "等待浏览器页面回执" }));
+        return;
+    }
+    if (event.type === "page_observation") {
+        const message: CloudAgentChatMessage = { id: event.eventId, role: "tool", title: String(payload.toolName || "workspace_page_control"), text, detail: { ...payload, eventType: event.type } };
+        setMessages((current) => appendUniqueMessage(current, message));
+        return;
+    }
+    if (event.type === "page_observation_timeout") {
+        setMessages((current) => appendUniqueMessage(current, { id: event.eventId, role: "error", title: "页面操作未确认", text: text || "页面没有及时回传结果，操作是否完成无法确认" }));
+        return;
+    }
     if (event.type === "user_interjection") {
         if (!text) return;
-        setMessages((current) => appendUniqueMessage(current, { id: String(payload.messageId || event.eventId), role: "user", text, interjection: "sent" }));
+        const messageId = String(payload.messageId || event.eventId);
+        // 本窗口发出的插话已有「发送中」气泡：服务端回显即表示已接收，改为等待送达，不再追加第二个。
+        setMessages((current) =>
+            current.some((item) => item.id === messageId)
+                ? current.map((item) => (item.id === messageId && item.interjection === "sending" ? { ...item, interjection: "sent" as const } : item))
+                : [...current, { id: messageId, role: "user", text, interjection: "sent" }],
+        );
         return;
     }
     if (event.type === "user_interjection_dropped") {
         const messageId = String(payload.messageId || event.eventId);
         const reason = String(payload.reason || "本轮已结束");
+        // 原话不再写回输入框（会覆盖正在输入的草稿）：消息上提供「作为下一轮发送 / 编辑」。
         setMessages((current) => {
-            const marked = current.map((item) => (item.id === messageId ? { ...item, interjection: "undelivered" as const } : item));
-            return appendUniqueMessage(marked, { id: `interjection-dropped-${messageId}`, role: "system", text: `${reason}，这条插话没有送到模型。需要的话重新发一次，它会作为新一轮。` });
+            const marked = current.map((item) => (item.id === messageId && item.interjection !== "requeued" ? { ...item, interjection: "undelivered" as const } : item));
+            return appendUniqueMessage(marked, { id: `interjection-dropped-${messageId}`, role: "system", text: `${reason}，这条插话没有送到模型。可以在这条消息上选择「作为下一轮发送」。` });
         });
-        setPrompt?.((current) => (current.trim() ? current : text));
         return;
     }
     if (event.type === "user_interjection_delivered") {
         // 送达后已进入模型上下文，撤回入口必须消失。
         const messageId = String(payload.messageId || "");
-        setMessages((current) => current.map((item) => (item.id === messageId && item.interjection === "sent" ? { ...item, interjection: "delivered" as const } : item)));
+        setMessages((current) => current.map((item) => (item.id === messageId && (item.interjection === "sent" || item.interjection === "sending") ? { ...item, interjection: "delivered" as const } : item)));
         return;
     }
     if (event.type === "user_interjection_withdrawn") {
         const messageId = String(payload.messageId || "");
+        // 撤回的原话由发起撤回的那个窗口放回排队队首，这里只更新状态，不碰输入框。
         setMessages((current) => current.map((item) => (item.id === messageId ? { ...item, interjection: "withdrawn" as const } : item)));
-        // 撤回的原话放回输入框，便于修改后重新插话；用户已经在输入新内容时不覆盖。
-        setPrompt?.((current) => (current.trim() ? current : text));
         return;
     }
     if (event.type === "run_cancelled") {
@@ -249,6 +300,7 @@ export function applyAgentEvent(
                       required: field.required === true,
                       allowCustom: field.allowCustom === true,
                       placeholder: field.placeholder === undefined ? undefined : String(field.placeholder),
+                      ...(typeof field.section === "string" && field.section.trim() ? { section: field.section.trim() } : {}),
                   }))
                   .filter((field) => field.id && field.title)
             : [];
@@ -270,6 +322,7 @@ export function applyAgentEvent(
                     allowFreeform: payload.allowFreeform !== false,
                     round: Number.isFinite(Number(payload.round)) ? Number(payload.round) : undefined,
                     maxRounds: Number.isFinite(Number(payload.maxRounds)) ? Number(payload.maxRounds) : undefined,
+                    ...(isForm && payload.recordDecision === true ? { recordDecision: true } : {}),
                 },
             }),
         );
@@ -288,6 +341,34 @@ export function applyAgentEvent(
         setApproval((current) => ({ approvalId, detail: payload, reason: current?.approvalId === approvalId ? current.reason : "" }));
         return;
     }
+    if (event.type === "memory_updated") {
+        const revisionId = String(payload.revisionId || "");
+        const changes = Array.isArray(payload.changes)
+            ? (payload.changes as Array<Record<string, unknown>>).map((change) => ({
+                  kind: (["add", "replace", "remove"].includes(String(change.kind)) ? String(change.kind) : "add") as "add" | "replace" | "remove",
+                  section: String(change.section || ""),
+                  before: change.before === undefined ? undefined : String(change.before),
+                  after: change.after === undefined ? undefined : String(change.after),
+              }))
+            : [];
+        const memoryUpdate = { revisionId, status: payload.status === "pending_review" ? ("pending" as const) : ("applied" as const), summary: String(payload.summary || ""), changes };
+        setMessages((current) => appendUniqueMessage(current, { id: `memory-${revisionId || event.eventId}`, role: "system", text: text || "长期记忆已更新", memoryUpdate }));
+        return;
+    }
+    if (event.type === "skill_install_suggested") {
+        const skills = Array.isArray(payload.skills)
+            ? (payload.skills as Array<Record<string, unknown>>)
+                  .map((skill) => ({ skillId: String(skill.skillId || ""), name: String(skill.name || ""), summary: skill.summary === undefined ? undefined : String(skill.summary), tag: skill.tag === undefined ? undefined : String(skill.tag) }))
+                  .filter((skill) => skill.skillId && skill.name)
+            : [];
+        if (!skills.length) return;
+        const reason = String(payload.reason || "");
+        setMessages((current) => appendUniqueMessage(current, { id: `skill-suggestion-${event.runId}`, role: "system", text: reason || "Agent 推荐安装技能", skillSuggestion: { reason, skills } }));
+        return;
+    }
+    // 这两个工具成功时已有专门的记忆卡片和安装卡片，不再重复渲染通用工具行；失败仍按工具行展示。
+    if (event.type === "tool_completed" && (payload.toolName === "memory_update" || payload.toolName === "skill_recommend")) return;
+    if (event.type === "tool_completed" && toolDetailRecord(payload.result).cacheReplay === true) return;
     if (event.type === "canvas_undone") {
         setMessages((current) =>
             current.map((item) => {
@@ -325,7 +406,7 @@ export function applyAgentEvent(
                 id: event.eventId,
                 role: "tool",
                 title: "previs_preview",
-                text: text || "已请求预演台生成白模预演",
+                text: text || "已请求世界引擎生成白模预演",
                 detail: { ...payload, eventType: event.type },
             }),
         );

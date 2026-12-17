@@ -12,6 +12,7 @@ import (
 type ManifestOperation struct {
 	Method              string             `json:"method"`
 	Path                string             `json:"path"`
+	IntervalSeconds     *int               `json:"intervalSeconds,omitempty"`
 	PathTemplate        any                `json:"pathTemplate,omitempty"`
 	OriginPath          bool               `json:"originPath,omitempty"`
 	ContentType         string             `json:"contentType,omitempty"`
@@ -21,6 +22,28 @@ type ManifestOperation struct {
 	Body                any                `json:"body,omitempty"`
 	Fields              map[string]string  `json:"fields,omitempty"`
 	Files               []ManifestFilePart `json:"files,omitempty"`
+}
+
+// ManifestUpload 声明“先上传素材、再按上游素材 ID 引用”的前置步骤。宿主在 create 之前
+// 对 Kinds 内的每个输入媒体执行一次该请求（模板里可用 media.* 引用当前媒体），
+// 用 ID 表达式从响应取出上游素材 ID，写入 media.uploadId 供 create 模板引用。
+// 恢复已有上游任务时不会重复上传。
+type ManifestUpload struct {
+	ManifestOperation
+	Kinds []string `json:"kinds"`
+	ID    any      `json:"id"`
+}
+
+type ManifestReceipt struct {
+	ManifestOperation
+	ReceiptPolicy
+	TaskID any `json:"taskId"`
+	State  any `json:"state"`
+}
+
+type ReceiptPolicy struct {
+	PendingConflictCode string `json:"pendingConflictCode,omitempty"`
+	RetryAfterNotFound  bool   `json:"retryAfterNotFound,omitempty"`
 }
 
 type ManifestFilePart struct {
@@ -50,12 +73,16 @@ type ManifestResponse struct {
 	TaskID            any  `json:"taskId,omitempty"`
 	Status            any  `json:"status,omitempty"`
 	Message           any  `json:"message,omitempty"`
-	Text              any  `json:"text,omitempty"`
-	Reasoning         any  `json:"reasoning,omitempty"`
-	Images            any  `json:"images,omitempty"`
-	Videos            any  `json:"videos,omitempty"`
-	Audios            any  `json:"audios,omitempty"`
-	Usage             any  `json:"usage,omitempty"`
+	// Stage 映射上游可读的排队/生成阶段文案，宿主只用于任务进度展示。
+	Stage any `json:"stage,omitempty"`
+	// QueueAhead 映射排在本任务前面的条数；分离式回查据此拉长回查间隔，减少长队列下的无效查询。
+	QueueAhead any `json:"queueAhead,omitempty"`
+	Text       any `json:"text,omitempty"`
+	Reasoning  any `json:"reasoning,omitempty"`
+	Images     any `json:"images,omitempty"`
+	Videos     any `json:"videos,omitempty"`
+	Audios     any `json:"audios,omitempty"`
+	Usage      any `json:"usage,omitempty"`
 }
 
 // ManifestAgentResponse describes the provider response shape for a
@@ -295,6 +322,11 @@ func ValidateManifest(manifest Manifest) error {
 		if err := ValidateImageParameters(provider.ImageParameters); err != nil {
 			return fmt.Errorf("provider %q image parameters: %w", provider.ID, err)
 		}
+		if rule := provider.VideoReferences; rule != nil {
+			if !hasCapability(provider.Capabilities, CapabilityVideo) || !rule.valid() {
+				return fmt.Errorf("provider %q has an invalid videoReferences contract", provider.ID)
+			}
+		}
 		for _, parameter := range provider.ImageParameters {
 			if parameter.Binding == "" {
 				return fmt.Errorf("provider %q image parameter %s requires a binding", provider.ID, parameter.Name)
@@ -327,11 +359,19 @@ func ValidateManifest(manifest Manifest) error {
 				return fmt.Errorf("unsupported protocol scope %q", scope)
 			}
 		}
-		if err := validateManifestOperation(provider.Create); err != nil {
+		if err := validateManifestOperation(provider.Create, false); err != nil {
 			return fmt.Errorf("provider %q create operation: %w", provider.ID, err)
 		}
+		if receipt := provider.Receipt; receipt != nil {
+			if !provider.IdempotentCreate || provider.Poll == nil || !strings.EqualFold(receipt.Method, http.MethodGet) || receipt.TaskID == nil || receipt.State == nil {
+				return fmt.Errorf("provider %q receipt requires idempotentCreate, poll, GET, taskId and state mappings", provider.ID)
+			}
+			if err := validateManifestOperation(receipt.ManifestOperation, false); err != nil {
+				return fmt.Errorf("provider %q receipt operation: %w", provider.ID, err)
+			}
+		}
 		if provider.Agent != nil {
-			if err := validateManifestOperation(*provider.Agent); err != nil {
+			if err := validateManifestOperation(*provider.Agent, false); err != nil {
 				return fmt.Errorf("provider %q agent operation: %w", provider.ID, err)
 			}
 			if provider.AgentResponse == nil {
@@ -339,19 +379,81 @@ func ValidateManifest(manifest Manifest) error {
 			}
 		}
 		if provider.Poll != nil {
-			if err := validateManifestOperation(*provider.Poll); err != nil {
+			backend := strings.TrimSpace(manifest.Runtime.Backend)
+			allowInterval := (backend == "" || backend == "declarative") && !provider.DetachedPolling && hasCapability(provider.Capabilities, CapabilityVideo)
+			if err := validateManifestOperation(*provider.Poll, allowInterval); err != nil {
 				return fmt.Errorf("provider %q poll operation: %w", provider.ID, err)
 			}
 		}
+		if provider.DetachedPolling && provider.Poll == nil {
+			return fmt.Errorf("provider %q detachedPolling requires a poll operation", provider.ID)
+		}
+		if provider.Upload != nil {
+			if err := validateManifestOperation(provider.Upload.ManifestOperation, false); err != nil {
+				return fmt.Errorf("provider %q upload operation: %w", provider.ID, err)
+			}
+			if provider.Upload.ID == nil || len(provider.Upload.Kinds) == 0 {
+				return fmt.Errorf("provider %q upload operation requires kinds and id mapping", provider.ID)
+			}
+			for _, kind := range provider.Upload.Kinds {
+				if kind != "image" && kind != "video" && kind != "audio" {
+					return fmt.Errorf("provider %q upload kind %q is unsupported", provider.ID, kind)
+				}
+			}
+		}
 		if provider.Cancel != nil {
-			if err := validateManifestOperation(*provider.Cancel); err != nil {
+			if err := validateManifestOperation(*provider.Cancel, false); err != nil {
 				return fmt.Errorf("provider %q cancel operation: %w", provider.ID, err)
 			}
 		}
 		if provider.Result != nil {
-			if err := validateManifestOperation(*provider.Result); err != nil {
+			if err := validateManifestOperation(*provider.Result, false); err != nil {
 				return fmt.Errorf("provider %q result operation: %w", provider.ID, err)
 			}
+		}
+		bindingNames := make(map[string]bool, len(provider.RequestBindings))
+		if provider.FinalizeDraft != nil {
+			if len(provider.VideoDrafts) == 0 {
+				return fmt.Errorf("provider %q must declare video drafts to override finalization", provider.ID)
+			}
+			if err := validateManifestOperation(*provider.FinalizeDraft, false); err != nil {
+				return fmt.Errorf("provider %q draft finalization: %w", provider.ID, err)
+			}
+		}
+		for modelID, draft := range provider.VideoDrafts {
+			if strings.TrimSpace(modelID) == "" || !hasCapability(provider.Capabilities, CapabilityVideo) ||
+				strings.TrimSpace(draft.Resolution) == "" || len(draft.FinalResolutions) == 0 {
+				return fmt.Errorf("provider %q has invalid video draft limits for %q", provider.ID, modelID)
+			}
+			seen := map[string]bool{strings.ToLower(strings.TrimSpace(draft.Resolution)): true}
+			for _, resolution := range draft.FinalResolutions {
+				key := strings.ToLower(strings.TrimSpace(resolution))
+				if key == "" || seen[key] {
+					return fmt.Errorf("provider %q has invalid final video resolution for %q", provider.ID, modelID)
+				}
+				seen[key] = true
+			}
+		}
+		for modelID, output := range provider.VideoOutputs {
+			if len(provider.VideoModes[modelID]) == 0 || output.MinSeconds < 1 || output.MaxSeconds < output.MinSeconds || len(output.Resolutions) == 0 {
+				return fmt.Errorf("provider %q has invalid video output limits for %q", provider.ID, modelID)
+			}
+		}
+		for modelID, modes := range provider.VideoModes {
+			if strings.TrimSpace(modelID) == "" || len(modes) == 0 || !hasCapability(provider.Capabilities, CapabilityVideo) {
+				return fmt.Errorf("provider %q has invalid video modes for %q", provider.ID, modelID)
+			}
+			for operation, limits := range modes {
+				if strings.TrimSpace(operation) == "" || limits.MaxImages < 0 || limits.Ratios == nil {
+					return fmt.Errorf("provider %q has invalid video mode %q for %q", provider.ID, operation, modelID)
+				}
+			}
+		}
+		for _, binding := range provider.RequestBindings {
+			if strings.TrimSpace(binding.Name) == "" || strings.ContainsAny(binding.Name, ".[] ") || binding.Value == nil || bindingNames[binding.Name] {
+				return fmt.Errorf("provider %q has invalid or duplicate request binding %q", provider.ID, binding.Name)
+			}
+			bindingNames[binding.Name] = true
 		}
 		for ruleIndex, rule := range provider.Validations {
 			if rule.Assert == nil || strings.TrimSpace(rule.Message) == "" {
@@ -395,8 +497,48 @@ func validatePaymentProviderContributions(manifest Manifest) error {
 				return fmt.Errorf("payment provider contribution %q has invalid notification response status", provider.ID)
 			}
 		}
+		methods := make(map[string]struct{}, len(provider.Methods))
+		for _, method := range provider.Methods {
+			if !ValidPaymentMethodID(method.ID) || strings.TrimSpace(method.Label) == "" {
+				return fmt.Errorf("payment provider contribution %q has invalid method %q", provider.ID, method.ID)
+			}
+			if _, exists := methods[method.ID]; exists {
+				return fmt.Errorf("payment provider contribution %q has duplicate method %q", provider.ID, method.ID)
+			}
+			methods[method.ID] = struct{}{}
+		}
+		if field := strings.TrimSpace(provider.MethodsField); field != "" && !manifestHasConfigField(manifest, field) {
+			return fmt.Errorf("payment provider contribution %q methods field %q is not a configuration field", provider.ID, field)
+		}
 	}
 	return nil
+}
+
+// ValidPaymentMethodID 限定支付方式 ID 为 1-32 位小写字母、数字、- 或 _，且以字母或数字开头；
+// 该值会原样作为渠道下单参数，宿主据此拒绝任意字符串。
+func ValidPaymentMethodID(value string) bool {
+	if len(value) == 0 || len(value) > 32 {
+		return false
+	}
+	for index, char := range value {
+		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') {
+			continue
+		}
+		if index > 0 && (char == '-' || char == '_') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func manifestHasConfigField(manifest Manifest, name string) bool {
+	for _, field := range manifest.Configuration.Fields {
+		if field.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeManifest(manifest *Manifest) error {
@@ -415,19 +557,42 @@ func normalizeManifestForProvider(manifest *Manifest, index int) error {
 		return fmt.Errorf("plugin provider contribution is missing")
 	}
 	provider := manifest.Contributes.Providers[index]
+	manifest.Metadata.PluginID = manifest.Metadata.ID
 	manifest.Metadata.ID = provider.ID
 	manifest.Metadata.Categories = provider.Capabilities
 	manifest.Metadata.Scopes = provider.Scopes
 	manifest.Metadata.Parameters = provider.Parameters
 	manifest.Metadata.ImageParameters = provider.ImageParameters
+	manifest.Metadata.VideoReferences = provider.VideoReferences
+	manifest.Metadata.VideoModes = provider.VideoModes
+	manifest.Metadata.VideoOutputs = provider.VideoOutputs
+	manifest.Metadata.VideoDrafts = provider.VideoDrafts
 	manifest.Metadata.Create = operationSummary(provider.Create)
+	manifest.Metadata.Agent = operationSummaryPtr(provider.Agent)
 	manifest.Metadata.Poll = operationSummaryPtr(provider.Poll)
+	manifest.Metadata.PollIntervalSeconds = 0
+	if provider.Poll != nil && provider.Poll.IntervalSeconds != nil {
+		manifest.Metadata.PollIntervalSeconds = *provider.Poll.IntervalSeconds
+	}
 	manifest.Metadata.Cancel = operationSummaryPtr(provider.Cancel)
 	manifest.Metadata.ContentType = provider.Create.ContentType
+	manifest.Metadata.TextWire, manifest.Metadata.AgentWire = "", ""
+	if hasCapability(provider.Capabilities, CapabilityText) {
+		manifest.Metadata.TextWire = TextWireForPath(provider.Create.Path)
+		if provider.Agent != nil {
+			manifest.Metadata.AgentWire = TextWireForPath(provider.Agent.Path)
+		}
+	}
+	manifest.Metadata.Auth = provider.Auth
 	manifest.Metadata.RequiresPublicMediaURLs = provider.RequiresPublicMediaURLs
+	manifest.Metadata.DetachedPolling = provider.DetachedPolling
+	manifest.Metadata.IdempotentCreate = provider.IdempotentCreate
 	manifest.Metadata.Kind = provider.Kind
 	manifest.Metadata.Execution = manifest.Runtime.Backend
 	manifest.Create = provider.Create
+	manifest.FinalizeDraft = provider.FinalizeDraft
+	manifest.Receipt = provider.Receipt
+	manifest.Upload = provider.Upload
 	manifest.Agent = provider.Agent
 	manifest.Poll = provider.Poll
 	manifest.Cancel = provider.Cancel
@@ -436,6 +601,7 @@ func normalizeManifestForProvider(manifest *Manifest, index int) error {
 	manifest.AgentResponse = provider.AgentResponse
 	manifest.Auth = provider.Auth
 	manifest.Validations = provider.Validations
+	manifest.RequestBindings = provider.RequestBindings
 	return nil
 }
 
@@ -459,7 +625,15 @@ func operationSummaryPtr(operation *ManifestOperation) string {
 	return operationSummary(*operation)
 }
 
-func validateManifestOperation(operation ManifestOperation) error {
+func validateManifestOperation(operation ManifestOperation, allowPollInterval bool) error {
+	if seconds := operation.IntervalSeconds; seconds != nil {
+		if !allowPollInterval {
+			return fmt.Errorf("intervalSeconds is only supported on a non-detached declarative video poll operation")
+		}
+		if *seconds < 5 || *seconds > 300 {
+			return fmt.Errorf("intervalSeconds must be between 5 and 300")
+		}
+	}
 	method := strings.ToUpper(strings.TrimSpace(operation.Method))
 	if method != http.MethodGet && method != http.MethodPost && method != http.MethodDelete && method != http.MethodPut {
 		return fmt.Errorf("unsupported HTTP method %q", operation.Method)

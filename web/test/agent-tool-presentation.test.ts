@@ -2,6 +2,14 @@ import { describe, expect, it } from "bun:test";
 import { AGENT_TOOL_NAMES, agentToolCategory, agentToolCategoryLabel, agentToolErrorClassLabel, agentToolStatus, agentVisionFailureSummary, friendlyAgentToolSummary } from "@/lib/canvas/agent-tool-presentation";
 
 describe("Agent tool presentation", () => {
+    it("distinguishes reading a drama shot from saving its revision", () => {
+        expect(agentToolCategory("drama_shot_read")).toBe("read");
+        expect(agentToolCategory("drama_shot_update")).toBe("operate");
+        expect(agentToolCategoryLabel("drama_shot_update", "operate")).toBe("修改分镜");
+        expect(friendlyAgentToolSummary("drama_shot_update", "", { eventType: "tool_completed" })).toContain("短剧分镜已保存");
+        expect(friendlyAgentToolSummary("drama_shot_update", "", { eventType: "tool_failed" })).toBe("短剧分镜未保存");
+    });
+
     it("separates read, create, and canvas operation activity", () => {
         expect(agentToolCategory("canvas_get_state", { eventType: "tool_completed" })).toBe("read");
         expect(agentToolCategoryLabel("canvas_get_state", "read")).toBe("读取清单");
@@ -111,11 +119,38 @@ describe("Agent tool presentation", () => {
             expect(friendlyAgentToolSummary("skill_read_file", "工具执行成功", detail)).toContain("可读参考文件 1 个");
         }
     });
+    it("describes auto-discovered skills separately from pinned ones", () => {
+        expect(friendlyAgentToolSummary("skills_load", "可自动发现 12 个已安装技能，正文按需读取", { eventType: "tool_completed", availableCount: 12, skillIds: [] })).toBe("可自动发现 12 个已安装技能");
+        expect(friendlyAgentToolSummary("skills_load", "可自动发现 12 个已安装技能（固定 2 个），正文按需读取", { eventType: "tool_completed", availableCount: 12, skillIds: ["a", "b"] })).toBe("可自动发现 12 个已安装技能 · 固定 2 个");
+        // 只有文案、没有结构化字段时也能读出数字
+        expect(friendlyAgentToolSummary("skills_load", "可自动发现 5 个已安装技能（固定 1 个），正文按需读取")).toBe("可自动发现 5 个已安装技能 · 固定 1 个");
+    });
+    it("summarizes memory and skill-market tools without calling them canvas writes", () => {
+        expect(agentToolCategory("memory_update")).toBe("other");
+        expect(agentToolCategory("skill_recommend")).toBe("other");
+        expect(agentToolCategory("skill_market_search")).toBe("read");
+        expect(friendlyAgentToolSummary("memory_update", "", { eventType: "tool_completed", result: { status: "pending_review" } })).toBe("记忆修改已提交，等你确认");
+        expect(friendlyAgentToolSummary("memory_update", "", { eventType: "tool_completed", result: { status: "unchanged" } })).toBe("记忆里已有这些内容，未改动");
+        expect(friendlyAgentToolSummary("memory_update", "只读模式不能修改长期记忆", { eventType: "tool_failed" })).toBe("长期记忆未更新");
+        expect(friendlyAgentToolSummary("skill_market_search", "", { eventType: "tool_completed", result: { matches: [{ skillId: "a" }, { skillId: "b" }] } })).toBe("技能市场找到 2 个候选");
+        expect(friendlyAgentToolSummary("skill_market_search", "", { eventType: "tool_completed", result: { matches: [] } })).toBe("技能市场没有匹配的技能");
+    });
     it("preserves other tools, approval summaries and legacy status fallback", () => {
         expect(friendlyAgentToolSummary("canvas_apply_ops", "", undefined, true)).toBe("准备更新画布内容");
         expect(friendlyAgentToolSummary("skills_load", "已从用户技能库固定加载 3 个技能")).toBe("已加载 3 个 Skills 技能");
         expect(agentToolStatus("canvas_get_state", "失败")).toBe("failed");
         expect(friendlyAgentToolSummary("canvas_get_state", "无法访问", { eventType: "tool_failed" })).toBe("获取画布清单失败");
+    });
+    it("distinguishes MCP execution from canvas writes and describes memory recall", () => {
+        expect(agentToolCategory("mcp_list_tools")).toBe("read");
+        expect(agentToolCategory("memory_search")).toBe("read");
+        expect(agentToolCategory("mcp_call_tool")).toBe("other");
+        expect(friendlyAgentToolSummary("mcp_call_tool", "", undefined, true)).toBe("准备调用外部 MCP 工具");
+        expect(friendlyAgentToolSummary("mcp_call_tool", "", { eventType: "tool_failed" })).toBe("外部 MCP 工具调用未完成");
+        expect(agentToolStatus("mcp_call_tool", "", { eventType: "tool_completed", result: { isError: true } })).toBe("failed");
+        expect(friendlyAgentToolSummary("mcp_call_tool", "", { eventType: "tool_completed", result: { isError: true } })).toBe("外部 MCP 工具调用未完成");
+        expect(friendlyAgentToolSummary("mcp_list_tools", "", { eventType: "tool_completed" })).toBe("已读取可用 MCP 连接与工具");
+        expect(friendlyAgentToolSummary("memory_search", "", { eventType: "tool_completed" })).toBe("已检索个人记忆与历史会话");
     });
 });
 
@@ -125,6 +160,7 @@ describe("Agent tool error classification", () => {
         expect(agentToolErrorClassLabel({ result: { errorClass: "state_conflict" } })).toBe("画布状态已变化");
         expect(agentToolErrorClassLabel({ errorClass: "permission_violation", errorClassLabel: "超出本轮权限" })).toBe("超出本轮权限");
         expect(agentToolErrorClassLabel({ result: { errorClass: "upstream_failure" } })).toBe("上游故障");
+        expect(agentToolErrorClassLabel({ errorClass: "external_result_uncertain" })).toBe("外部操作结果待核对");
         expect(agentToolErrorClassLabel({ errorClass: "admission_failure" })).toBe("媒体生成准入失败");
         expect(agentToolErrorClassLabel({ errorClass: "invalid_model_output" })).toBe("模型输出问题");
         expect(agentToolErrorClassLabel({ errorClass: "unknown_new_class" })).toBe("工具执行失败");

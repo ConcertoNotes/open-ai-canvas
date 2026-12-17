@@ -389,6 +389,9 @@ func (s *Service) DeleteProject(userID string, id string) error {
 		return BadAuthRequest("项目仍有进行中的生成任务，请等待任务完成或取消后再删除")
 	}
 	if err := s.repo.DeleteProject(userID, id, canvasUpdates); err != nil {
+		if errors.Is(err, repository.ErrCanvasAgentBusy) {
+			return &AppError{Status: 409, Code: 409, Reason: "canvas_agent_busy", Message: "项目画布的 Agent 仍在执行或收尾，请先停止并等待任务完成后再删除"}
+		}
 		if errors.Is(err, repository.ErrProjectHasActiveTasks) {
 			return BadAuthRequest("项目仍有进行中的生成任务，请等待任务完成或取消后再删除")
 		}
@@ -660,7 +663,8 @@ func (s *Service) ensureTaskProjectActive(userID string, canvasOrProjectID strin
 		if project.Status == model.ProjectStatusArchived {
 			return BadAuthRequest("项目已归档，无法创建生成任务")
 		}
-		return nil
+		// 关联短剧的精修画布：生成花费计入作品预算，预算用完后画布上也不能再提交。
+		return s.ensureDramaCanvasBudget(project.ID)
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
@@ -673,6 +677,9 @@ func (s *Service) ensureTaskProjectActive(userID string, canvasOrProjectID strin
 	}
 	if project.Status == model.ProjectStatusArchived {
 		return BadAuthRequest("项目已归档，无法创建生成任务")
+	}
+	if project.Type == "short-drama" {
+		return s.ensureDramaCanvasBudget(project.ID)
 	}
 	return nil
 }

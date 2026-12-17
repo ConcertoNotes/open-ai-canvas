@@ -1,4 +1,5 @@
 import { localForageStorageForScope } from "@/lib/localforage-storage";
+import { creationMessageMayHaveExternalVideoResult } from "@/lib/creation-message-recovery";
 import { getActiveUserScope } from "@/lib/user-scope";
 
 export const CREATION_CONVERSATIONS_KEY = "creation-conversations-v1";
@@ -9,6 +10,8 @@ type PendingCreationMessage = {
     mode?: string;
     status?: string;
     taskIds?: string[];
+    errorKind?: string;
+    error?: string;
 };
 
 export type StoredCreationConversation = {
@@ -28,18 +31,18 @@ export function removeCreationConversationSnapshot<T extends { id: string }>(con
     return next;
 }
 
+/**
+ * 媒体消息的前端等待可能先于后端结束（轮询中断、长视频），消息曾被判失败但任务其实已经成功。
+ * 失败态一并纳入恢复：任务成功就把结果补回消息；后端已确认失败（errorKind=task）的不再反复订阅。
+ */
 function isRecoverableCreationMessage(message: PendingCreationMessage) {
     if (message.role !== "assistant" || !message.taskIds?.length) return false;
     if (message.mode === "text") return message.status === "streaming" || message.status === "pending";
-    // 媒体消息的前端等待可能先于后端结束（例如长视频），消息被判失败但任务其实已经成功。
-    // 失败态一并纳入恢复：任务确实失败时收敛结果不变，任务成功时把结果补回消息。
-    return message.status === "pending" || message.status === "error";
+    return message.status === "pending" || (message.status === "error" && (message.errorKind !== "task" || creationMessageMayHaveExternalVideoResult(message)));
 }
 
 export function pendingCreationTaskKey(conversations: StoredCreationConversation[]) {
-    return conversations
-        .flatMap((conversation) => conversation.messages.flatMap((message) => (isRecoverableCreationMessage(message) ? [`${conversation.id}:${message.id}:${(message.taskIds || []).join(",")}`] : [])))
-        .join("|");
+    return conversations.flatMap((conversation) => conversation.messages.flatMap((message) => (isRecoverableCreationMessage(message) ? [`${conversation.id}:${message.id}:${(message.taskIds || []).join(",")}`] : []))).join("|");
 }
 
 export function pendingCreationTaskIds(conversations: StoredCreationConversation[]) {
@@ -52,8 +55,14 @@ export function pendingCreationTaskIds(conversations: StoredCreationConversation
     return Array.from(new Set(taskIds));
 }
 
-export async function loadCreationConversations<T extends StoredCreationConversation>() {
-    const storage = localForageStorageForScope(getActiveUserScope());
+export async function loadCreationConversations<T extends StoredCreationConversation>(scope = getActiveUserScope()) {
+    const storage = localForageStorageForScope(scope);
+    const synced = await storage.getItem("creation-history-sync-v1");
+    if (synced) {
+        const envelope = JSON.parse(synced);
+        if (envelope.version !== 1 || !Array.isArray(envelope.conversations)) throw new Error("创作对话同步缓存无效");
+        return envelope.conversations as T[];
+    }
     const value = await storage.getItem(CREATION_CONVERSATIONS_KEY);
     if (!value) return null;
     let parsed: unknown;
@@ -66,7 +75,7 @@ export async function loadCreationConversations<T extends StoredCreationConversa
     return parsed as T[];
 }
 
-function persistableCreationConversations<T extends StoredCreationConversation>(conversations: T[]) {
+export function persistableCreationConversations<T extends StoredCreationConversation>(conversations: T[]) {
     return conversations.map((conversation) => ({
         ...conversation,
         messages: conversation.messages.map((message) => {

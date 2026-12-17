@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"yingce/backend/internal/model"
 )
 
@@ -74,10 +75,16 @@ func (r *Repository) TotalCreditBalance() (int64, error) {
 	return total, err
 }
 
-func (r *Repository) AdminUsers(keyword string, role model.UserRole, status model.UserStatus, limit int, offset int) ([]model.User, int64, error) {
+// group 为空表示不过滤；default 分组同时匹配未分配分组（空编码）的用户。
+func (r *Repository) AdminUsers(keyword string, role model.UserRole, status model.UserStatus, group string, limit int, offset int) ([]model.User, int64, error) {
 	var users []model.User
 	var total int64
 	query := r.db.Model(&model.User{})
+	if value := strings.TrimSpace(group); value == model.DefaultUserGroupCode {
+		query = query.Where("user_group = ? OR user_group = ''", value)
+	} else if value != "" {
+		query = query.Where("user_group = ?", value)
+	}
 	if value := strings.TrimSpace(keyword); value != "" {
 		pattern := "%" + strings.ToLower(value) + "%"
 		query = query.Where("lower(username) LIKE ? OR lower(display_name) LIKE ? OR lower(email) LIKE ?", pattern, pattern, pattern)
@@ -170,6 +177,13 @@ func (r *Repository) CreateUserWithEmailVerification(user *model.User, verificat
 
 func (r *Repository) ResetUserPasswordWithEmailVerification(userID string, email string, purpose string, verificationCodeID string, passwordHash string, usedAt time.Time) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockProfileUser(tx, userID); err != nil {
+			return err
+		}
+		var user model.User
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, "id = ?", userID).Error; err != nil {
+			return err
+		}
 		codeResult := tx.Model(&model.EmailVerificationCode{}).
 			Where("id = ? AND email = ? AND purpose = ? AND used_at IS NULL AND expires_at > ?", verificationCodeID, email, purpose, usedAt).
 			Update("used_at", usedAt)
@@ -189,12 +203,7 @@ func (r *Repository) ResetUserPasswordWithEmailVerification(userID string, email
 		if userResult.RowsAffected != 1 {
 			return ErrEmailVerificationCodeInvalid
 		}
-		if err := tx.Delete(&model.AuthSession{}, "user_id = ?", userID).Error; err != nil {
-			return err
-		}
-		return tx.Model(&model.EmailVerificationCode{}).
-			Where("email = ? AND purpose = ? AND used_at IS NULL", email, purpose).
-			Update("used_at", usedAt).Error
+		return invalidatePasswordResetState(tx, userID, email, purpose, usedAt)
 	})
 }
 

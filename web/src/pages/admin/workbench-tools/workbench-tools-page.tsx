@@ -1,7 +1,9 @@
 import { createClientUUID } from "@/lib/client-id";
-import { App, Button, Form, Input, InputNumber, Modal, Select, Switch, Upload } from "antd";
+import { App, Button, Form, Input, InputNumber, Select, Switch, Upload } from "antd";
+import { AdminModal } from "@/pages/admin/ui/overlays";
+import { AdminFieldTag, AdminRecordCell } from "@/pages/admin/ui/record";
 import type { ColumnsType } from "antd/es/table";
-import { CloudUpload, Edit3, Plus, RefreshCw, Search, Trash2, WandSparkles } from "lucide-react";
+import { CloudUpload, Edit3, Plus, RefreshCw, Search, Trash2, Shapes } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { AdminPageFrame } from "@/pages/admin/components/admin-shell";
@@ -116,7 +118,7 @@ function ResourceUpload({ label, value, kind = "image", disabled, upload, onChan
     const [uploading, setUploading] = useState(false);
     return (
         <div className="admin-workbench-resource-upload">
-            <div className="admin-workbench-resource-preview">{value.url ? kind === "video" ? <video src={value.url} controls preload="metadata" /> : <img src={value.url} alt={label} /> : <WandSparkles className="size-5" />}</div>
+            <div className="admin-workbench-resource-preview">{value.url ? kind === "video" ? <video src={value.url} controls preload="metadata" /> : <img src={value.url} alt={label} /> : <Shapes className="size-5" />}</div>
             <div className="admin-workbench-resource-actions">
                 <strong>{label}</strong>
                 <small>{value.id ? (value.url ? "已上传" : "已上传，预览暂不可用") : "选择文件上传"}</small>
@@ -347,15 +349,12 @@ export default function WorkbenchToolsPage() {
             dataIndex: "name",
             render: (_, tool) => (
                 <div className="admin-workbench-tool-main">
-                    <span className="admin-workbench-tool-icon">{tool.iconUrl ? <img src={tool.iconUrl} alt="" /> : <WandSparkles className="size-4" />}</span>
-                    <span>
-                        <strong>{tool.name}</strong>
-                        <small>{tool.subtitle || tool.description}</small>
-                    </span>
+                    <span className="admin-workbench-tool-icon">{tool.iconUrl ? <img src={tool.iconUrl} alt="" /> : <Shapes className="size-4" />}</span>
+                    <AdminRecordCell primary={tool.name} secondary={tool.subtitle || tool.description} />
                 </div>
             ),
         },
-        { title: "分类", dataIndex: "categoryId", width: 140, align: "center", render: workbenchCategoryLabel },
+        { title: "分类", dataIndex: "categoryId", width: 140, align: "center", render: (categoryId: string) => <AdminFieldTag>{workbenchCategoryLabel(categoryId)}</AdminFieldTag> },
         { title: "预设", dataIndex: "presets", width: 90, align: "center", render: (value: WorkbenchPromptPreset[]) => `${value.filter((item) => item.enabled).length} 项启用` },
         { title: "排序", dataIndex: "sortOrder", width: 80, align: "center" },
         {
@@ -410,11 +409,11 @@ export default function WorkbenchToolsPage() {
                     </Button>
                 </div>
                 <AdminDataTable
-                    table={{ className: "app-data-table", rowKey: "id", loading, pagination: false, columns, dataSource: visibleTools, scroll: { x: 900 } }}
+                    table={{ className: "app-data-table", rowKey: "id", loading, pagination: false, columns, dataSource: visibleTools, tableLayout: "fixed", scroll: { x: 900 } }}
                     empty={<div className="admin-workbench-tools-empty">当前类型还没有工具，使用“新建工具”创建首个目录项。</div>}
                 />
             </div>
-            <Modal
+            <AdminModal
                 title={draft.id ? "编辑工作台工具" : "新建工作台工具"}
                 open={editorOpen}
                 onCancel={() => !editorBusy && setEditorOpen(false)}
@@ -641,7 +640,7 @@ export default function WorkbenchToolsPage() {
                         ))}
                     </section>
                 </Form>
-            </Modal>
+            </AdminModal>
         </AdminPageFrame>
     );
 }

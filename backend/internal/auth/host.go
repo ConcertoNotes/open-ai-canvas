@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,8 @@ type Host interface {
 	DecryptSecret(value string) (string, error)
 	SettingsEncryptionKey() ([]byte, error)
 	BrandName() string
+	// BindReferral 记录注册来源推广码；推广码无效或写入失败不影响注册。
+	BindReferral(inviteeID string, code string)
 	RecordActivity(userID string, event string, count int)
 	AllowRequest(ctx context.Context, key string, limit int, window time.Duration) (bool, error)
 	RequestRetryAfter(ctx context.Context, key string, window time.Duration) time.Duration
@@ -35,6 +38,7 @@ func (nopHost) DecryptSecret(value string) (string, error) {
 }
 func (nopHost) SettingsEncryptionKey() ([]byte, error) { return nil, nil }
 func (nopHost) BrandName() string                      { return DefaultBrandName }
+func (nopHost) BindReferral(string, string)            {}
 func (nopHost) RecordActivity(string, string, int)     {}
 func (nopHost) AllowRequest(context.Context, string, int, time.Duration) (bool, error) {
 	return true, nil
@@ -44,12 +48,32 @@ func (nopHost) RequestRetryAfter(context.Context, string, time.Duration) time.Du
 }
 
 type Service struct {
-	repo           *repository.Repository
-	host           Host
-	mailSender     func(EmailSettingValue, string, string, string) error
-	emailCodeMu    sync.Mutex
-	registrationMu sync.Mutex
-	sms            SMSDelivery
+	repo                *repository.Repository
+	host                Host
+	mailSender          func(EmailSettingValue, string, string, string) error
+	turnstileHTTPClient *http.Client
+	geetestHTTPClient   *http.Client
+	emailCodeMu         sync.Mutex
+	registrationMu      sync.Mutex
+	libtvMu             sync.Mutex
+	libtv               *libTVRuntime
+	sms                 SMSDelivery
+	wechatHTTPClient    *http.Client
+}
+
+// SetTurnstileHTTPClient is intended for tests and controlled embedders. The
+// production path uses a short-lived client with a fixed Cloudflare endpoint.
+func (s *Service) SetTurnstileHTTPClient(client *http.Client) {
+	if s == nil {
+		return
+	}
+	s.turnstileHTTPClient = client
+}
+
+func (s *Service) SetGeetestHTTPClient(client *http.Client) {
+	if s != nil {
+		s.geetestHTTPClient = client
+	}
 }
 
 type SMSDelivery interface {

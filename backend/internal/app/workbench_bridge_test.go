@@ -13,6 +13,9 @@ func TestCreateWorkbenchVideoTaskUsesReferenceModeAndPrice(t *testing.T) {
 	profile := DefaultModelCapabilityConfigForModel(string(model.ChannelInterfaceMiniMaxVideo), "MiniMax-H3")
 	profile.Video.Operations = []string{"text_to_video", "image_to_video", "reference_to_video", "audio_to_video"}
 	profile.Video.References.MaxImages = 2
+	totalVideoLimit := 15
+	profile.Video.References.MaxTotalVideoDuration = &totalVideoLimit
+	profile.Video.References.MaxTotalAudioDuration = ptr(15)
 	profile.Video.Resolutions = []string{"480P"}
 	profile.Video.DefaultResolution = "480P"
 	capabilityJSON, err := json.Marshal(profile)
@@ -25,6 +28,10 @@ func TestCreateWorkbenchVideoTaskUsesReferenceModeAndPrice(t *testing.T) {
 		&model.ChannelModelPriceTier{ID: "video-text-price", ChannelModelID: "video-model", SelectorKey: `{"operation":"text_to_video"}`, SelectorJSON: `{"operation":"text_to_video"}`, BillingMode: "fixed_request", UnitPriceMicrocredits: 10, PriceConfigured: true, Enabled: true},
 		&model.ChannelModelPriceTier{ID: "video-image-price", ChannelModelID: "video-model", SelectorKey: `{"operation":"image_to_video"}`, SelectorJSON: `{"operation":"image_to_video"}`, BillingMode: "fixed_request", UnitPriceMicrocredits: 20, PriceConfigured: true, Enabled: true},
 		&model.Resource{ID: "video-image", UserID: "user", Kind: "image", Status: model.ResourceStatusReady},
+		&model.Resource{ID: "video-ref-1", UserID: "user", Kind: "video", Status: model.ResourceStatusReady, DurationMs: 8064},
+		&model.Resource{ID: "video-ref-2", UserID: "user", Kind: "video", Status: model.ResourceStatusReady, DurationMs: 8064},
+		&model.Resource{ID: "audio-ref-1", UserID: "user", Kind: "audio", Status: model.ResourceStatusReady, DurationMs: 8064},
+		&model.Resource{ID: "audio-ref-2", UserID: "user", Kind: "audio", Status: model.ResourceStatusReady, DurationMs: 8064},
 	} {
 		if err := db.Create(record).Error; err != nil {
 			t.Fatal(err)
@@ -46,7 +53,7 @@ func TestCreateWorkbenchVideoTaskUsesReferenceModeAndPrice(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			config, err := s.resolveWorkbenchProviderConfig(req.Kind, resolved.Operation, resolved.Model, resolved.LogicalModelID, resolved.ChannelID, resolved.Parameters, resolved.Input)
+			config, err := s.resolveWorkbenchProviderConfig(testGroupUserID(s), req.Kind, resolved.Operation, resolved.Model, resolved.LogicalModelID, resolved.ChannelID, resolved.Parameters, resolved.Input)
 			if err != nil || config["priceTierId"] != tc.price {
 				t.Fatalf("pre-admission config = %v, error = %v, want price %q", config, err, tc.price)
 			}
@@ -95,6 +102,26 @@ func TestCreateWorkbenchVideoTaskUsesReferenceModeAndPrice(t *testing.T) {
 			}
 		})
 	}
+	referencePrice := &model.ChannelModelPriceTier{
+		ID: "video-reference-price", ChannelModelID: "video-model",
+		SelectorKey: `{"operation":"video_to_video"}`, SelectorJSON: `{"operation":"video_to_video"}`,
+		BillingMode: "fixed_request", UnitPriceMicrocredits: 20, PriceConfigured: true, Enabled: true,
+	}
+	if err := db.Create(referencePrice).Error; err != nil {
+		t.Fatal(err)
+	}
+	overLimit := WorkbenchTaskInput{
+		Kind: WorkbenchKindVideo, Prompt: "Animate the subject", Model: "MiniMax-H3", ChannelID: "channel",
+		Parameters: map[string]any{"resolution": "480P", "ratio": "16:9", "seconds": 15},
+		References: []workbench.TaskReference{{ResourceID: "video-ref-1", Kind: "video"}, {ResourceID: "video-ref-2", Kind: "video"}},
+	}
+	if _, err := s.CreateWorkbenchTask("user", overLimit, "", ""); err == nil || err.Error() != "参考视频总时长不能超过 15 秒" {
+		t.Fatalf("CreateWorkbenchTask() error = %v, want total reference duration rejection", err)
+	}
+	overLimit.References = []workbench.TaskReference{{ResourceID: "video-image", Kind: "image"}, {ResourceID: "audio-ref-1", Kind: "audio"}, {ResourceID: "audio-ref-2", Kind: "audio"}}
+	if _, err := s.CreateWorkbenchTask("user", overLimit, "", ""); err == nil || err.Error() != "参考音频总时长不能超过 15 秒" {
+		t.Fatalf("CreateWorkbenchTask() error = %v, want total audio duration rejection", err)
+	}
 	// An image-to-video-only model must still reject an ordinary reference image.
 	profile.Video.Operations = []string{"image_to_video"}
 	capabilityJSON, _ = json.Marshal(profile)
@@ -116,7 +143,7 @@ func TestCreateWorkbenchVideoTaskUsesReferenceModeAndPrice(t *testing.T) {
 func TestResolveWorkbenchProviderConfigMapsWorkbenchParameters(t *testing.T) {
 	service := &Service{}
 
-	image, err := service.resolveWorkbenchProviderConfig(WorkbenchKindImage, "image", "image-model", "logical-image", "", map[string]any{
+	image, err := service.resolveWorkbenchProviderConfig(testGroupUserID(service), WorkbenchKindImage, "image", "image-model", "logical-image", "", map[string]any{
 		"size": "1024x1024", "quality": "high", "imageResolution": "2k", "count": 2,
 	}, map[string]any{})
 	if err != nil {
@@ -128,7 +155,7 @@ func TestResolveWorkbenchProviderConfigMapsWorkbenchParameters(t *testing.T) {
 		}
 	}
 
-	video, err := service.resolveWorkbenchProviderConfig(WorkbenchKindVideo, "text_to_video", "video-model", "logical-video", "", map[string]any{
+	video, err := service.resolveWorkbenchProviderConfig(testGroupUserID(service), WorkbenchKindVideo, "text_to_video", "video-model", "logical-video", "", map[string]any{
 		"seconds": 8, "ratio": "9:16", "resolution": "1080P", "generateAudio": true, "watermark": false,
 	}, map[string]any{})
 	if err != nil {
