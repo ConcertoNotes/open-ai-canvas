@@ -4,6 +4,12 @@
 
 易支付渠道协议全部封装在本插件内：V1 下单默认 `POST /mapi.php`（MD5），查单 `GET /api.php?act=order`；V2 下单 `POST /api/pay/create`（RSA，`method=jump`），异步通知为 form/JSON，成功应答 `success`。配置字段包括 `publicBaseUrl`、`pid`、`key`、`gateway`、`submitMode`、`settlementCurrency`、`payTypes`、`version`、`checkoutMode`、`privateKey`、`platformPublicKey`。
 
+### XorPay
+
+使用 `https://xorpay.com/yipay`、V1 和人民币结算，按商户实际开通的方式选择支付宝或微信。服务端下单用 `POST /yipay/mapi`，页面跳转用 `/yipay/submit`。商户订单号查单走原生签名接口 `GET /api/query2/{aid}`，仅传订单号和签名。原生状态不能独立证明实收金额和支付流水，积分入账依赖验签成功的异步通知。网关已收款却未到账时请在商户后台核实并补发通知。
+
+普通查单返回 `new` 时订单仍待支付。手动关单或站内超时后，再次确认 `new` 时仅关闭站内订单，标记 `LOCAL_CLOSED`。原二维码可能仍可支付，请勿继续使用。网关确认过期则保留 `expire`。关单后仍处理验签通过且金额和流水校验成功的到账通知，重复通知不会重复入账。
+
 ### submit.php 页面跳转
 
 `submitMode=submit` 时插件不在服务端调用网关，而是按 `pid`、`type`、`out_trade_no`、`notify_url`、`return_url`、`name`、`money` 计算 MD5 签名，生成 `{gateway}/submit.php?...` 作为跳转地址；宿主经 `/api/payments/orders/:id/checkout` 302 到该地址，网关在买家浏览器内按设备选择支付页，因此不传 `device`。地址只含签名，不含商户密钥。该方式只支持 V1/MD5 和 `redirect` 收银方式；查单、关单和通知校验与 `mapi.php` 方式相同。
@@ -32,7 +38,7 @@ V1 关单先查单：已支付订单返回付款凭据，未付款订单只关�
   "apiVersion": "yingce.plugin/v1",
   "id": "official-payment-epay",
   "name": "易支付",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "author": "Epay",
   "description": "易支付适配器，支持 V1/MD5（mapi.php 接口或 submit.php 页面跳转）与 V2/RSA，可同时启用支付宝/微信/QQ/USDT 等多种支付方式。",
   "enabled": true,

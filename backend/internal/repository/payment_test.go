@@ -11,6 +11,41 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestPaymentLocalCloseAllowsVerifiedLateCreditOnce(t *testing.T) {
+	db := openPaymentTestDB(t)
+	repo := New(db)
+	order := model.PaymentOrder{
+		ID: "local-close", UserID: "member", MerchantOrderNo: "local-merchant", ProviderID: "epay",
+		PaymentMethod: "alipay", AmountFen: 100, Currency: "CNY", ChargeAmountFen: 100, ChargeCurrency: "CNY",
+		CreditsMicrocredits: 1_000_000, Status: model.PaymentOrderPending, ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkPaymentOrderClosed(order.ID, "LOCAL_CLOSED"); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := repo.PaymentOrder(order.ID)
+	if err != nil || closed.Status != model.PaymentOrderClosed || closed.CreditedAt != nil {
+		t.Fatalf("closed order = %+v, err = %v", closed, err)
+	}
+	evidence := PaymentEvidence{ProviderTradeNo: "alipay-late", ProviderStatus: "TRADE_SUCCESS", AmountFen: 99, Currency: "CNY"}
+	if _, _, err := repo.CompletePaymentOrder(order.ProviderID, order.MerchantOrderNo, evidence); !errors.Is(err, ErrPaymentEvidenceMismatch) {
+		t.Fatalf("mismatched payment = %v", err)
+	}
+	evidence.AmountFen = 100
+	for i := 0; i < 2; i++ {
+		paid, granted, err := repo.CompletePaymentOrder(order.ProviderID, order.MerchantOrderNo, evidence)
+		if err != nil || paid.Status != model.PaymentOrderCredited || granted != (i == 0) {
+			t.Fatalf("attempt %d: order = %+v, granted = %t, err = %v", i, paid, granted, err)
+		}
+	}
+	var account model.CreditAccount
+	if err := db.First(&account, "user_id = ?", order.UserID).Error; err != nil || account.AvailableMicrocredits != order.CreditsMicrocredits {
+		t.Fatalf("balance = %d, err = %v", account.AvailableMicrocredits, err)
+	}
+}
+
 func TestCompletePaymentOrderGrantsCreditsExactlyOnce(t *testing.T) {
 	db := openPaymentTestDB(t)
 	repo := New(db)

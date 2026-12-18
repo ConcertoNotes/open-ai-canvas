@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	epayPluginVersion = "1.1.0"
+	epayPluginVersion = "1.1.2"
 	epayQRLifetime    = 10 * time.Minute
 	maxEpayResponse   = 2 << 20
 )
@@ -68,8 +68,17 @@ func (p *EpayProvider) ValidateConfig(config Config) error {
 			return fmt.Errorf("易支付平台公钥无效: %w", err)
 		}
 	}
-	if _, err := epayGateway(config); err != nil {
+	gateway, err := epayGateway(config)
+	if err != nil {
 		return err
+	}
+	if isXorPay(gateway) {
+		if version != "0" || strings.ToUpper(strings.TrimSpace(config["settlementCurrency"])) == "USD" {
+			return errors.New("XorPay 易支付仅支持 V1 和人民币结算")
+		}
+		if strings.ContainsAny(strings.TrimSpace(config["pid"]), "/?#\\") || strings.TrimSpace(config["pid"]) == "." || strings.TrimSpace(config["pid"]) == ".." {
+			return errors.New("XorPay 商户号无效")
+		}
 	}
 	switch strings.TrimSpace(config["submitMode"]) {
 	case "", "api":
@@ -132,6 +141,9 @@ func (p *EpayProvider) CreateOrder(ctx context.Context, config Config, request C
 
 	version := epayVersion(config)
 	path := "/mapi.php"
+	if isXorPay(strings.TrimRight(strings.TrimSpace(config["gateway"]), "/")) {
+		path = "/mapi"
+	}
 	successCode := "1"
 	if version == "1" {
 		params["method"] = "jump"
@@ -208,7 +220,11 @@ func epaySubmitURL(config Config, request CreateRequest, payType string) (string
 	}
 	query.Set("sign", epayMD5Sign(params, config["key"]))
 	query.Set("sign_type", "MD5")
-	return strings.TrimRight(base, "/") + "/submit.php?" + query.Encode(), nil
+	path := "/submit"
+	if !isXorPay(base) {
+		path += ".php"
+	}
+	return base + path + "?" + query.Encode(), nil
 }
 
 func (p *EpayProvider) QueryOrder(ctx context.Context, config Config, request QueryRequest) (Result, error) {
@@ -223,6 +239,9 @@ func (p *EpayProvider) QueryOrder(ctx context.Context, config Config, request Qu
 	}
 
 	base, _ := epayGateway(config)
+	if isXorPay(base) {
+		return p.queryXorPay(ctx, config, request.MerchantOrderNo)
+	}
 	query := url.Values{}
 	query.Set("act", "order")
 	query.Set("pid", strings.TrimSpace(config["pid"]))
@@ -259,7 +278,16 @@ func (p *EpayProvider) CloseOrder(ctx context.Context, config Config, request Cl
 		if err != nil {
 			return Result{}, err
 		}
-		if result.Paid {
+		if result.Paid || result.Closed {
+			return result, nil
+		}
+		if isXorPay(strings.TrimRight(strings.TrimSpace(config["gateway"]), "/")) {
+			// XorPay 无主动撤码接口。仅在本次查单明确未付款时关闭站内订单。
+			if result.ProviderStatus != "new" {
+				return Result{}, &ProviderError{Code: "xorpay_close_unconfirmed", Message: "无法确认 XorPay 订单未付款"}
+			}
+			result.Closed = true
+			result.ProviderStatus = "LOCAL_CLOSED"
 			return result, nil
 		}
 		result.Closed = true
@@ -419,7 +447,11 @@ func epayGateway(config Config) (string, error) {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", errors.New("易支付网关必须是有效的 HTTP(S) 根地址")
 	}
-	return strings.TrimRight(gateway, "/"), nil
+	base := strings.TrimRight(gateway, "/")
+	if strings.EqualFold(strings.TrimSuffix(parsed.Hostname(), "."), "xorpay.com") && !isXorPay(base) {
+		return "", errors.New("XorPay 网关请填写 https://xorpay.com/yipay")
+	}
+	return base, nil
 }
 
 func epayVersion(config Config) string {
